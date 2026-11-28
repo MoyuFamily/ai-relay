@@ -4,13 +4,14 @@
 // Verified active API model lineups as of Nov 2026.
 
 import type { ProviderConfig } from './types';
+import { FREE_PROVIDERS } from './free-registry';
 
 /**
  * All built-in providers and their active configurations.
  * Mainstream providers (OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter)
  * are listed first so new users get instant out-of-the-box support.
  */
-export const PROVIDERS: Record<string, ProviderConfig> = {
+const BUILTIN_PROVIDERS: Record<string, ProviderConfig> = {
   openai: {
     name: 'openai',
     displayName: 'OpenAI',
@@ -138,6 +139,17 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
       { id: 'mimo-v2.6-pro-coding', displayName: 'MiMo v2.6 Pro (Coding)', contextWindow: 1000000, maxOutput: 128000, supportsStream: true, supportsVision: true, supportsTools: true },
     ],
   },
+};
+
+/**
+ * Built-in mainstream providers + community free-tier providers sourced from
+ * the FreeLLMAPI free catalog. Free providers use the `flm_` prefix so they
+ * never collide with built-in names; they are opt-in (need a key/placeholder
+ * in env or KV) and routed only by exact model-id match.
+ */
+export const PROVIDERS: Record<string, ProviderConfig> = {
+  ...BUILTIN_PROVIDERS,
+  ...FREE_PROVIDERS,
 };
 
 /** Known provider names (for usage trend queries etc.) */
