@@ -8,14 +8,26 @@ import {
   validateTempKey,
 } from '@/lib/relay/auth';
 import { markCooldown, updateMemoryKeyPool } from '@/lib/relay/key-pool';
-import { __adminConfigCacheForTests, createMemoryMockKV } from '@/lib/admin/admin-config';
-import { __resetDefaultConfigStore } from '@/lib/config-store';
+import {
+  __adminConfigCacheForTests,
+  createMemoryMockKV,
+  getKV,
+  saveCustomProvider,
+  saveModelAliasConfig,
+  setManagedKeys,
+} from '@/lib/admin/admin-config';
+import { __resetBootstrapAuthCacheForTests, initializeBootstrapApiKey } from '@/lib/admin/bootstrap-auth';
+import { __resetRuntimeSettingsCacheForTests, saveRuntimeSettings } from '@/lib/admin/runtime-settings';
+import { __resetDefaultConfigStore, getDefaultConfigStore } from '@/lib/config-store';
+import { hashDeviceToken } from '@/lib/local/device-auth';
 
 describe('Security hardening & Local Relay sync flows', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     __adminConfigCacheForTests.clear();
+    __resetBootstrapAuthCacheForTests();
+    __resetRuntimeSettingsCacheForTests();
     __resetDefaultConfigStore();
     const mock = createMemoryMockKV();
     (global as any)._mockKVInstance = mock;
@@ -26,6 +38,8 @@ describe('Security hardening & Local Relay sync flows', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    __resetBootstrapAuthCacheForTests();
+    __resetRuntimeSettingsCacheForTests();
     __resetDefaultConfigStore();
   });
 
@@ -76,7 +90,16 @@ describe('Security hardening & Local Relay sync flows', () => {
   });
 
   describe('Local Relay device flow & authenticated config sync (/api/local/*)', () => {
+    const snapshotUrl = 'http://localhost/api/local/config/snapshot';
+    const versionUrl = 'http://localhost/api/local/config/version';
+
+    async function registerDevice(token: string) {
+      const kv = await getKV();
+      await kv!.set(`device_token:${await hashDeviceToken(token)}`, 'device-1');
+    }
+
     it('blocks unauthenticated access to /api/local/config/version and /api/local/config/snapshot', async () => {
+      vi.stubEnv('RELAY_ADMIN_KEY', 'admin-secret');
       vi.stubEnv('RELAY_API_KEY', 'relay-secret');
       const { GET: getVersion } = await import('@/app/api/local/config/version/route');
       const { GET: getSnapshot } = await import('@/app/api/local/config/snapshot/route');
@@ -86,6 +109,12 @@ describe('Security hardening & Local Relay sync flows', () => {
 
       const unauthSnapshotRes = await getSnapshot(new NextRequest('http://localhost/api/local/config/snapshot'));
       expect(unauthSnapshotRes.status).toBe(401);
+
+      for (const token of ['invalid-secret', 'dt_unregistered']) {
+        const headers = { Authorization: `Bearer ${token}` };
+        expect((await getVersion(new NextRequest(versionUrl, { headers }))).status).toBe(401);
+        expect((await getSnapshot(new NextRequest(snapshotUrl, { headers }))).status).toBe(401);
+      }
 
       const authedSnapshotRes = await getSnapshot(
         new NextRequest('http://localhost/api/local/config/snapshot', {
@@ -98,11 +127,156 @@ describe('Security hardening & Local Relay sync flows', () => {
       expect(snap).toHaveProperty('providers');
     });
 
+    it('limits upstream keys to admins and verified devices while preserving relay client snapshots', async () => {
+      vi.stubEnv('RELAY_ADMIN_KEY', 'admin-secret');
+      vi.stubEnv('RELAY_API_KEY', 'relay-secret');
+      vi.stubEnv('ALLOW_LOCAL_KEY_SYNC', 'true');
+      vi.stubEnv('OPENAI_KEYS', 'sk-env-overridden');
+      vi.stubEnv('CLAUDE_KEYS', 'sk-env-claude');
+      await saveRuntimeSettings({ extraClientKeys: ['runtime-client-secret', 'dt_unregistered-client'] });
+      await setManagedKeys('openai', ['sk-managed-openai']);
+      await saveCustomProvider({
+        name: 'custom',
+        displayName: 'Custom',
+        baseUrl: 'https://custom.example.com/v1',
+        modelPrefixes: ['custom-'],
+        headerFormat: 'openai',
+        envKeyField: 'CUSTOM_KEYS',
+      });
+      await saveModelAliasConfig({ aliases: { friendly: 'gpt-5.4' }, hidden: [] });
+      const deviceToken = 'dt_verified-device';
+      await registerDevice(deviceToken);
+      const { key: tempKey } = await generateTempKey(300);
+      const { GET: getVersion } = await import('@/app/api/local/config/version/route');
+      const { GET: getSnapshot } = await import('@/app/api/local/config/snapshot/route');
+      const keyReads = vi.spyOn(getDefaultConfigStore(), 'getProviderKeys');
+
+      const relayHeaders: Array<[string, Record<string, string>]> = [
+        ['relay bearer', { Authorization: 'Bearer relay-secret' }],
+        ['relay x-api-key', { 'x-api-key': 'relay-secret' }],
+        ['runtime client', { Authorization: 'Bearer runtime-client-secret' }],
+        ['unregistered device-shaped client key', { Authorization: 'Bearer dt_unregistered-client' }],
+        ['temporary key', { Authorization: `Bearer ${tempKey}` }],
+        ['relay bearer with admin x-api-key', { Authorization: 'Bearer relay-secret', 'x-api-key': 'admin-secret' }],
+      ];
+      for (const [label, headers] of relayHeaders) {
+        const version = await getVersion(new NextRequest(versionUrl, { headers }));
+        expect(version.status, label).toBe(200);
+        const response = await getSnapshot(new NextRequest(snapshotUrl, { headers }));
+        expect(response.status, label).toBe(200);
+        expect(response.headers.get('cache-control'), label).toBe('no-store, max-age=0');
+        const snapshot = await response.json();
+        expect(snapshot, label).toMatchObject({
+          version: expect.any(Number),
+          providers: { custom: { name: 'custom', displayName: 'Custom' } },
+          modelAliases: { aliases: { friendly: 'gpt-5.4' }, hidden: [] },
+          providerKeys: {},
+        });
+        expect(JSON.stringify(snapshot), label).not.toContain('sk-managed-openai');
+        expect(JSON.stringify(snapshot), label).not.toContain('sk-env-claude');
+      }
+      expect(keyReads).not.toHaveBeenCalled();
+
+      for (const token of ['admin-secret', deviceToken]) {
+        const response = await getSnapshot(new NextRequest(snapshotUrl, {
+          headers: { Authorization: `Bearer ${token}` },
+        }));
+        expect(response.status, token).toBe(200);
+        const snapshot = await response.json();
+        expect(snapshot.providerKeys, token).toMatchObject({
+          openai: ['sk-managed-openai'],
+          anthropic: ['sk-env-claude'],
+        });
+      }
+      expect(keyReads).toHaveBeenCalled();
+    });
+
+    it('retains RELAY_API_KEY admin fallback without elevating extra client keys or x-api-key', async () => {
+      vi.stubEnv('RELAY_ADMIN_KEY', '');
+      vi.stubEnv('RELAY_API_KEY', 'relay-secret');
+      vi.stubEnv('ALLOW_LOCAL_KEY_SYNC', 'true');
+      await saveRuntimeSettings({ extraClientKeys: ['runtime-client-secret'] });
+      await setManagedKeys('openai', ['sk-managed-openai']);
+      const { GET } = await import('@/app/api/local/config/snapshot/route');
+
+      const fallback = await GET(new NextRequest(snapshotUrl, {
+        headers: { Authorization: 'Bearer relay-secret' },
+      }));
+      expect(fallback.status).toBe(200);
+      expect((await fallback.json()).providerKeys.openai).toEqual(['sk-managed-openai']);
+
+      const clientHeaders: Record<string, string>[] = [
+        { Authorization: 'Bearer runtime-client-secret' },
+        { 'x-api-key': 'relay-secret' },
+      ];
+      for (const headers of clientHeaders) {
+        const response = await GET(new NextRequest(snapshotUrl, { headers }));
+        expect(response.status).toBe(200);
+        expect((await response.json()).providerKeys).toEqual({});
+      }
+    });
+
+    it('retains bootstrapped admin sync without elevating runtime client keys', async () => {
+      vi.stubEnv('RELAY_ADMIN_KEY', '');
+      vi.stubEnv('RELAY_API_KEY', '');
+      vi.stubEnv('ALLOW_LOCAL_KEY_SYNC', 'true');
+      await initializeBootstrapApiKey('bootstrap-admin-secret');
+      await saveRuntimeSettings({ extraClientKeys: ['runtime-client-secret'] });
+      await setManagedKeys('openai', ['sk-managed-openai']);
+      const { GET } = await import('@/app/api/local/config/snapshot/route');
+
+      const admin = await GET(new NextRequest(snapshotUrl, {
+        headers: { Authorization: 'Bearer bootstrap-admin-secret' },
+      }));
+      expect(admin.status).toBe(200);
+      expect((await admin.json()).providerKeys.openai).toEqual(['sk-managed-openai']);
+      const client = await GET(new NextRequest(snapshotUrl, {
+        headers: { Authorization: 'Bearer runtime-client-secret' },
+      }));
+      expect(client.status).toBe(200);
+      expect((await client.json()).providerKeys).toEqual({});
+    });
+
+    it('applies environment and runtime key sync policy to both admins and verified devices', async () => {
+      vi.stubEnv('RELAY_ADMIN_KEY', 'admin-secret');
+      vi.stubEnv('RELAY_API_KEY', 'relay-secret');
+      vi.stubEnv('ALLOW_LOCAL_KEY_SYNC', 'false');
+      await setManagedKeys('openai', ['sk-managed-openai']);
+      const deviceToken = 'dt_verified-device';
+      await registerDevice(deviceToken);
+      const { GET } = await import('@/app/api/local/config/snapshot/route');
+      const keyReads = vi.spyOn(getDefaultConfigStore(), 'getProviderKeys');
+
+      async function checkTokens(expectedKeys: Record<string, string[]>) {
+        for (const token of ['admin-secret', deviceToken, 'relay-secret']) {
+          const response = await GET(new NextRequest(snapshotUrl, {
+            headers: { Authorization: `Bearer ${token}` },
+          }));
+          expect(response.status, token).toBe(200);
+          const snapshot = await response.json();
+          expect(snapshot.providerKeys, token).toEqual(token === 'relay-secret' ? {} : expectedKeys);
+        }
+      }
+
+      await checkTokens({});
+      expect(keyReads).not.toHaveBeenCalled();
+      await saveRuntimeSettings({ allowLocalKeySync: true });
+      await checkTokens({ openai: ['sk-managed-openai'] });
+      expect(keyReads).toHaveBeenCalled();
+      keyReads.mockClear();
+      vi.stubEnv('ALLOW_LOCAL_KEY_SYNC', 'true');
+      await saveRuntimeSettings({ allowLocalKeySync: false });
+      await checkTokens({});
+      expect(keyReads).not.toHaveBeenCalled();
+    });
+
     it('completes end-to-end device verification, enforces one-time token pickup, and syncs usage without @vercel/kv env vars', async () => {
       delete process.env.KV_REST_API_URL;
       delete process.env.KV_REST_API_TOKEN;
       vi.stubEnv('RELAY_ADMIN_KEY', 'admin-secret');
       vi.stubEnv('RELAY_API_KEY', 'relay-secret');
+      vi.stubEnv('ALLOW_LOCAL_KEY_SYNC', 'true');
+      await setManagedKeys('openai', ['sk-managed-openai']);
 
       const { POST: createSession, GET: pollSession } = await import('@/app/api/local/devices/session/route');
       const { POST: verifyDevice } = await import('@/app/api/local/devices/verify/route');
@@ -163,6 +337,7 @@ describe('Security hardening & Local Relay sync flows', () => {
         })
       );
       expect(snapRes.status).toBe(200);
+      expect((await snapRes.json()).providerKeys.openai).toEqual(['sk-managed-openai']);
 
       const batchRes = await uploadBatch(
         new NextRequest('http://localhost/api/local/usage/batch', {

@@ -82,26 +82,24 @@ export async function verifyDeviceToken(token: string): Promise<string | null> {
   }
 }
 
-/**
- * Authenticate requests to `/api/local/config/*`.
- * Accepts a verified device token (`Bearer dt_...`), a valid admin token,
- * or a valid relay API key. Returns a 401 Response if unauthenticated.
- */
-export async function requireLocalSyncAuth(request: Request): Promise<Response | null> {
+type LocalSyncRole = 'device' | 'admin' | 'relay';
+
+/** Authenticate a local sync request and distinguish privileged callers. */
+export async function authenticateLocalSync(request: Request): Promise<LocalSyncRole | Response> {
   const authHeader = request.headers.get('authorization');
   const bearerToken = authHeader?.replace(/^Bearer\s+/i, '').trim() || '';
 
   if (bearerToken.startsWith('dt_')) {
     const deviceId = await verifyDeviceToken(bearerToken);
-    if (deviceId) return null;
+    if (deviceId) return 'device';
   }
 
   if ((await requireAdminAuth(request)) === null) {
-    return null;
+    return 'admin';
   }
 
   if (await validateAuth(request)) {
-    return null;
+    return 'relay';
   }
 
   return Response.json(
@@ -114,4 +112,10 @@ export async function requireLocalSyncAuth(request: Request): Promise<Response |
     },
     { status: 401 }
   );
+}
+
+/** Return a 401 response unless the request has a valid local sync credential. */
+export async function requireLocalSyncAuth(request: Request): Promise<Response | null> {
+  const auth = await authenticateLocalSync(request);
+  return typeof auth === 'string' ? null : auth;
 }

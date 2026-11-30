@@ -4,15 +4,15 @@
 
 import { NextRequest } from 'next/server';
 import type { ConfigSnapshot } from '@/lib/config-store/types';
-import { requireLocalSyncAuth } from '@/lib/local/device-auth';
+import { authenticateLocalSync } from '@/lib/local/device-auth';
 import { PROVIDERS } from '@/lib/providers/registry';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  const authErr = await requireLocalSyncAuth(request);
-  if (authErr) return authErr;
+  const auth = await authenticateLocalSync(request);
+  if (typeof auth !== 'string') return auth;
 
   try {
     const { getDefaultConfigStore } = await import('@/lib/config-store');
@@ -30,10 +30,11 @@ export async function GET(request: NextRequest) {
     const providerKeys: Record<string, string[]> = {};
     const { getRuntimeSettings } = await import('@/lib/admin/runtime-settings');
     const runtimeSettings = await getRuntimeSettings();
-    const allowKeySync =
+    const allowKeySync = auth !== 'relay' && (
       typeof runtimeSettings.allowLocalKeySync === 'boolean'
         ? runtimeSettings.allowLocalKeySync
-        : process.env.ALLOW_LOCAL_KEY_SYNC !== 'false';
+        : process.env.ALLOW_LOCAL_KEY_SYNC !== 'false'
+    );
 
     await Promise.all(
       Object.entries(allProviderDefs).map(async ([providerName, cfg]) => {
