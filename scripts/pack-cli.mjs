@@ -51,9 +51,13 @@ function resolveEsbuild() {
       .sort()
       .reverse();
     for (const entry of candidates) {
-      const jsBin = path.join(pnpmDir, entry, 'node_modules', 'esbuild', 'bin', 'esbuild');
-      if (fs.existsSync(jsBin)) {
-        return { cmd: process.execPath, prefixArgs: [jsBin] };
+      const binFile = path.join(pnpmDir, entry, 'node_modules', 'esbuild', 'bin', isWindows ? 'esbuild.exe' : 'esbuild');
+      if (fs.existsSync(binFile)) {
+        return { cmd: binFile, prefixArgs: [] };
+      }
+      const fallbackBin = path.join(pnpmDir, entry, 'node_modules', 'esbuild', 'bin', 'esbuild');
+      if (fs.existsSync(fallbackBin)) {
+        return { cmd: fallbackBin, prefixArgs: [] };
       }
     }
   }
