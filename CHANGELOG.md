@@ -8,6 +8,28 @@
 
 （暂无）
 
+## [3.2.0] - 2026-12-06
+
+### Added
+- **零配置只读演示沙箱（`/demo` & `/api/demo/*`）**：
+  - 所有部署形态（VPS / Docker、Cloudflare Workers、Vercel）开箱即用，无需额外环境变量；`/demo` 与 `/demo/local-relay` 提供覆盖全部 11 个 Tab 的完整只读示例数据与一键部署 / GitHub Star 引导，写请求统一返回 `403 demo_read_only`，与真实 `/admin`、`/v1/*`、存储和密钥彻底隔离。
+- **独立零依赖 npm CLI（`@moyutech/airelay`）与自动化发布流水线**：
+  - 新增 `scripts/pack-cli.mjs`、`scripts/publish-cli.mjs` 与 `.github/workflows/npm-publish.yml`（支持 npm OIDC Trusted Publishing 与 `NPM_TOKEN`），用户可直接通过 `npx @moyutech/airelay` 或 `npm install -g @moyutech/airelay` 零克隆启动本地代理；通过 esbuild `--define` 同步注入 `__AIRELAY_VERSION__`，并完善 npm 首页文档与 CLI 引导。
+- **自动模型元数据推断（`src/lib/providers/model-metadata.ts`）**：
+  - `/api/admin/providers/models`、`/api/admin/providers`、`/v1/models` 及 Admin 界面自动按上游返回字段、内置 `PROVIDERS` 目录与模型家族启发式规则推断 `contextWindow`、`maxOutput`、`supportsStream`、`supportsVision`、`supportsTools`，消除繁琐的手动参数填写。
+
+### Changed
+- **极简 Provider & API Key 接入与管理体验**：
+  - 重构 `CustomProviderModal` 为原生 `<dialog>` 极简向导：紧凑分类预设、直达「获取 API Key ↗」链接、单输入框快速接入（自定义中转 / Ollama 仅需 Base URL + Key）、内置 Provider 安全追加密钥不覆盖默认模型、智能粘贴与 Cherry Studio / NewAPI 链接导入、折叠式高级选项及一键「验证并保存」（支持失败后内联强制保存）。
+  - 精简 `KeysTab`、`ProviderTable`、`ProviderConfigEditor` 与 `SetupTab`：新增零密钥状态快速引导卡片、已配置 Provider 置顶排序、默认单行密文输入（支持显隐、IME 安全回车与多行粘贴自动切批量）、内联单 Key 测试状态、两步内联删除确认及非阻塞 Toast 通知（全面替换 `window.alert`/`window.confirm`）。
+  - 移除 Provider 模型配置中 7 个冗余数值/复选框，仅保留 Model ID、可选显示名与只读能力摘要。
+  - 在 `/admin` 与 `/admin/local-relay` 补充 GitHub Star 引导入口，并更新 FAQ 与安装指南。
+
+### Fixed
+- **自定义 Provider 连通性测试状态误报**：修复 `/keys/test` 返回 HTTP 200 `{ valid: false }` 时前端误判连通成功的问题，同时移除虚假 `*-demo` 测试模型占位，改为基于真实探测/默认模型及草稿配置执行测试。
+- **本地 Ollama 地址校验与刷新提示**：统一 `isAllowedProviderBaseUrl` 校验，允许 `http://127.0.0.1` / `http://localhost` 端点（仍拒绝公网明文 HTTP）；修复刷新 Provider 密钥列表后内联成功提示被清除的问题。
+- **CLI 打包在严格 pnpm 环境下的兼容性**：修复 `pack-cli.mjs` 在 CI 严格 `node_modules/.pnpm` 目录查找并直接执行原生 `esbuild` 二进制的问题，修复 `npm-publish.yml` OIDC 鉴权占位符冲突。
+
 ## [3.1.0] - 2026-12-06
 
 ### Added
