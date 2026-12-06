@@ -14,9 +14,9 @@ feature/* (或小改动直接提交) ──▶ main ──▶ CI 验证 & 自动
    - **Vercel**：自动从 `main` 构建上线。
    - **Cloudflare Workers**：通过一键部署关联 GitHub 仓库后，由 Cloudflare Workers Builds 自动执行 `pnpm run build`（自动识别 `WORKERS_CI=1` 走 OpenNext 构建）与 `npx wrangler deploy` 上线；旧版 Cloudflare Pages 用户继续兼容 [deploy-cf.yml](../.github/workflows/deploy-cf.yml)。
    - **Docker (GHCR)**：[docker-publish.yml](../.github/workflows/docker-publish.yml) 自动构建并推送 `latest` 多架构镜像。
-   - **npm CLI (`airelay`)**：[npm-publish.yml](../.github/workflows/npm-publish.yml) 在推送 `v*` Tag 或手动触发 `workflow_dispatch` 时，自动调用 `pnpm run publish:cli -- --provenance`（构建零依赖产物 → 临时目录解压冒烟测试 → 发布 npm），同时支持 **npm OIDC Trusted Publishing（零 Token）** 与 **`NPM_TOKEN` Secret**。
+   - **npm CLI (`@moyutech/airelay`)**：[npm-publish.yml](../.github/workflows/npm-publish.yml) 在推送 `v*` Tag 或手动触发 `workflow_dispatch` 时，自动调用 `pnpm run publish:cli -- --provenance`（构建零依赖产物 → 临时目录解压冒烟测试 → 发布 npm），同时支持 **npm OIDC Trusted Publishing（零 Token）** 与 **`NPM_TOKEN` Secret**。
 
-## `airelay` npm 自动发布配置
+## `@moyutech/airelay` npm 自动发布配置
 
 ### 方式 1：本地一条命令发布（首次占坑推荐）
 
@@ -35,7 +35,7 @@ pnpm run publish:cli -- --dry-run
 ### 方式 2：GitHub Actions 全自动发布（后续每次打 `v*` Tag 自动发版）
 
 二选一配置即可：
-1. **OIDC Trusted Publishing（推荐，免维护 Token）**：首次发布 `airelay` 后，在 npmjs.com 的 `airelay` → **Settings → Trusted Publisher → GitHub Actions** 绑定仓库 `MoyuFamily/ai-relay` 与工作流 `npm-publish.yml`，后续打 Tag 即可无密码自动发布。
+1. **OIDC Trusted Publishing（推荐，免维护 Token）**：首次发布 `@moyutech/airelay` 后，在 npmjs.com 的 `@moyutech/airelay` → **Settings → Trusted Publisher → GitHub Actions** 绑定仓库 `MoyuFamily/ai-relay` 与工作流 `npm-publish.yml`，后续打 Tag 即可无密码自动发布。
 2. **Granular Access Token**：在 npmjs.com 生成带 `Bypass 2FA` + `Packages: Read and write` 权限的 Token，添加到 GitHub 仓库 **Settings → Secrets and variables → Actions → `NPM_TOKEN`**。
 
 ## 版本号发布（可选）

@@ -4,9 +4,9 @@
 // ============================================================
 // Produces a self-contained, zero-dependency npm package under `dist-npm/`
 // ready for `npm pack` / `npm publish --access public` so users can run:
-//   npx airelay init
-//   npx airelay local:start
-//   npm install -g airelay
+//   npx @moyutech/airelay init
+//   npx @moyutech/airelay local:start
+//   npm install -g @moyutech/airelay
 
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -94,7 +94,7 @@ fs.chmodSync(binPath, 0o755);
 
 // Generate standalone package.json
 const cliPkg = {
-  name: 'airelay',
+  name: '@moyutech/airelay',
   version: pkgVersion,
   description:
     'Lightweight personal AI API gateway CLI — unified OpenAI & Anthropic endpoint for Claude Code, Codex, Cursor, and local scripts',
@@ -147,9 +147,9 @@ if (fs.existsSync(licenseSrc)) {
 }
 
 // Generate focused npm README.md
-const npmReadme = `# airelay
+const npmReadme = `# @moyutech/airelay
 
-**Lightweight local AI API gateway CLI** from [MoyuFamily/ai-relay](https://github.com/MoyuFamily/ai-relay) — one local endpoint (\`http://127.0.0.1:3147\`) for OpenAI, Anthropic (Claude), Google Gemini, DeepSeek, OpenRouter, and custom compatible providers.
+**Lightweight local AI API gateway CLI** (\`airelay\`) from [MoyuFamily/ai-relay](https://github.com/MoyuFamily/ai-relay) — one local endpoint (\`http://127.0.0.1:3147\`) for OpenAI, Anthropic (Claude), Google Gemini, DeepSeek, OpenRouter, and custom compatible providers.
 
 - **Zero dependencies & instant startup** — pre-bundled ESM, runs in ~35ms via \`npx\` or global install
 - **Bidirectional OpenAI ↔ Anthropic translation** — use OpenAI-compatible relays inside Claude Code, or Claude models via OpenAI SDKs
@@ -160,11 +160,11 @@ const npmReadme = `# airelay
 
 \`\`\`bash
 # Run directly with npx (no clone needed)
-npx airelay init
-npx airelay local:start
+npx @moyutech/airelay init
+npx @moyutech/airelay local:start
 
-# Or install globally
-npm install -g airelay
+# Or install globally (provides the \`airelay\` command)
+npm install -g @moyutech/airelay
 airelay init && airelay local:start
 \`\`\`
 
@@ -200,4 +200,4 @@ MIT
 
 fs.writeFileSync(path.join(outRoot, 'README.md'), npmReadme);
 
-console.log(`\n✓ Built standalone npm package at ${outRoot} (airelay@${pkgVersion})`);
+console.log(`\n✓ Built standalone npm package at ${outRoot} (@moyutech/airelay@${pkgVersion})`);

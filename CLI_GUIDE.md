@@ -6,7 +6,19 @@
 
 ## 1. 安装与验证
 
-### 方式 A：从源码安装（当前立即可用）
+### 方式 A：通过 npm / npx 零 clone 运行（推荐）
+
+```bash
+# 免安装直接运行
+npx @moyutech/airelay init
+npx @moyutech/airelay local:start
+
+# 或全局安装（提供 airelay 命令）
+npm install -g @moyutech/airelay
+airelay --help
+```
+
+### 方式 B：从源码安装
 
 ```bash
 git clone https://github.com/MoyuFamily/ai-relay.git
@@ -20,21 +32,8 @@ pnpm link --global
 airelay --help
 ```
 
-### 方式 B：通过 npm / npx 零 clone 运行（发版至 npm 后可用）
-
-> 维护者发布指南见 [docs/RELEASE-FLOW.md](docs/RELEASE-FLOW.md)（执行 `pnpm run pack:cli && npm publish dist-npm --access public` 即可发布独立零依赖包）。
-
-```bash
-# 免安装直接运行
-npx airelay init
-npx airelay local:start
-
-# 或全局安装
-npm install -g airelay
-airelay --help
-```
-
 > 无需全局链接也可以直接通过仓库脚本运行：`pnpm run local:start` 或 `pnpm run cli -- init`。
+> 维护者发版说明见 [docs/RELEASE-FLOW.md](docs/RELEASE-FLOW.md)。
 
 ---
 
