@@ -2,24 +2,28 @@
 
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import LogoIcon from './components/LogoIcon';
-import OverviewTab from './components/OverviewTab';
-import KeysTab from './components/KeysTab';
-import ToolsTab from './components/ToolsTab';
-import WebhooksTab from './components/WebhooksTab';
-import SetupTab from './components/SetupTab';
-import ProviderHealthTab from './components/ProviderHealthTab';
-import UsageReportTab from './components/UsageReportTab';
-import RequestLogsTab from './components/RequestLogsTab';
-import ModelAliasesTab from './components/ModelAliasesTab';
-import SecurityTab from './components/SecurityTab';
-import RoutingPolicyTab from './components/RoutingPolicyTab';
 import CcSwitchImportButton from './components/CcSwitchImportButton';
 import { ErrorDetailPanel } from '../components/ErrorDetailPanel';
 import { BottomNav, type TabId } from '../components/BottomNav';
 import type { AdminData, PriorityRule, PriorityRuleConflict } from './types';
 import { TRANSLATIONS } from './translations';
 import { useAdminHandlers } from './adminHandlers';
+
+// Code-split heavy Admin tabs so initial /admin bundle stays small (especially
+// avoiding eager recharts/d3 + all 11 tabs on login screen and first tab render).
+const OverviewTab = dynamic(() => import('./components/OverviewTab'), { ssr: false });
+const KeysTab = dynamic(() => import('./components/KeysTab'), { ssr: false });
+const ToolsTab = dynamic(() => import('./components/ToolsTab'), { ssr: false });
+const WebhooksTab = dynamic(() => import('./components/WebhooksTab'), { ssr: false });
+const SetupTab = dynamic(() => import('./components/SetupTab'), { ssr: false });
+const ProviderHealthTab = dynamic(() => import('./components/ProviderHealthTab'), { ssr: false });
+const UsageReportTab = dynamic(() => import('./components/UsageReportTab'), { ssr: false });
+const RequestLogsTab = dynamic(() => import('./components/RequestLogsTab'), { ssr: false });
+const ModelAliasesTab = dynamic(() => import('./components/ModelAliasesTab'), { ssr: false });
+const SecurityTab = dynamic(() => import('./components/SecurityTab'), { ssr: false });
+const RoutingPolicyTab = dynamic(() => import('./components/RoutingPolicyTab'), { ssr: false });
 
 function generateClientRandomKey(): string {
   const bytes = new Uint8Array(24);
@@ -214,8 +218,12 @@ export default function AdminPage() {
     }
   };
 
+  // Scope 15s auto-refresh to tabs that display live /api/admin overview/key stats
+  // (avoids unnecessary Upstash/D1/KV reads when viewing Logs, Tools, Security, etc.).
+  const shouldAutoRefreshOverview = activeTab === 'overview' || activeTab === 'keys';
+
   useEffect(() => {
-    if (!authenticated) return;
+    if (!authenticated || !shouldAutoRefreshOverview) return;
 
     let interval: ReturnType<typeof setInterval> | null = null;
     let autoRefreshInFlight = false;
@@ -257,7 +265,7 @@ export default function AdminPage() {
       stopAutoRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [authenticated, fetchData]);
+  }, [authenticated, shouldAutoRefreshOverview, fetchData]);
 
 
   const adminFetch = async (path: string) => {
@@ -285,7 +293,7 @@ export default function AdminPage() {
       if (forceRefresh) {
         await adminFetch('/api/cron/probe?manual=1');
       }
-      setProviderHealthData(await adminFetch(`/api/admin/provider-health${forceRefresh ? '?refresh=1' : ''}`));
+      setProviderHealthData(await adminFetch(`/api/admin/provider-health?historyLimit=20${forceRefresh ? '&refresh=1' : ''}`));
     } finally {
       setV21Loading(false);
     }
@@ -316,7 +324,6 @@ export default function AdminPage() {
       if (!res.ok) throw new Error(json.error?.message || 'Failed to save priority rules');
       setPriorityRules(json.rules || []);
       setPriorityMessage('优先级规则已保存');
-      await fetchData(true);
     } catch (err) {
       setPriorityMessage(err instanceof Error ? err.message : String(err));
     } finally {

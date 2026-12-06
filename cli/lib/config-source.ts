@@ -67,7 +67,10 @@ export class CloudConfigSource implements ConfigSource {
       headers['Authorization'] = `Bearer ${this.deviceToken}`;
     }
 
-    const response = await fetch(url, { headers });
+    const response = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
 
     if (!response.ok) {
       throw new Error(
@@ -85,6 +88,9 @@ export class CloudConfigSource implements ConfigSource {
       clearInterval(this.watchInterval);
     }
     this.watchInterval = setInterval(callback, 30000);
+    if (typeof this.watchInterval.unref === 'function') {
+      this.watchInterval.unref();
+    }
   }
 
   describe(): string {
@@ -171,6 +177,7 @@ export function fileConfigToSnapshot(fileConfig: Partial<FileConfig>): ConfigSna
  */
 export class FileConfigSource implements ConfigSource {
   private watcher?: fsSync.FSWatcher;
+  private debounceTimeout?: NodeJS.Timeout;
 
   constructor(private readonly filePath: string) {}
 
@@ -194,11 +201,10 @@ export class FileConfigSource implements ConfigSource {
     }
 
     // fs.watch can fire multiple times for a single change, debounce it
-    let timeout: NodeJS.Timeout | undefined;
     try {
       this.watcher = fsSync.watch(this.filePath, () => {
-        if (timeout) clearTimeout(timeout);
-        timeout = setTimeout(callback, 100);
+        if (this.debounceTimeout) clearTimeout(this.debounceTimeout);
+        this.debounceTimeout = setTimeout(callback, 100);
       });
 
       // Handle watcher errors (e.g., file deleted)
@@ -222,6 +228,10 @@ export class FileConfigSource implements ConfigSource {
    * Stop watching for changes.
    */
   dispose(): void {
+    if (this.debounceTimeout) {
+      clearTimeout(this.debounceTimeout);
+      this.debounceTimeout = undefined;
+    }
     if (this.watcher) {
       this.watcher.close();
       this.watcher = undefined;

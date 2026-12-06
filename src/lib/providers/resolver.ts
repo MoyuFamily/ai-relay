@@ -5,7 +5,8 @@
 import type { ProviderConfig } from './types';
 import { PROVIDERS } from './registry';
 import { getDefaultConfigStore } from '../config-store';
-import { findMatchingPriorityRule } from '../admin/priority-rules-core';
+import { findMatchingPriorityRule, type PriorityRule } from '../admin/priority-rules-core';
+import { isCloudflareSync } from '../cf-env';
 
 /**
  * Model alias mapping — lets users request common names that get
@@ -55,43 +56,134 @@ export async function resolveModelAlias(model: string, forceRefresh = false): Pr
  * Automatically resolves aliases before matching.
  * Returns null if no provider matches.
  */
+interface PrefixIndexEntry {
+  lowerPrefix: string;
+  isWildcard: boolean;
+  provider: ProviderConfig;
+}
+
+interface ProviderLookupIndex {
+  exactModels: Map<string, ProviderConfig>;
+  exactPrefixes: Map<string, ProviderConfig>;
+  wildcardPrefixes: PrefixIndexEntry[]; // sorted descending by prefix length
+}
+
+function isWildcardPrefix(lowerPrefix: string): boolean {
+  const last = lowerPrefix.charCodeAt(lowerPrefix.length - 1);
+  // '-', '.', '_', '/', ':'
+  return last === 45 || last === 46 || last === 95 || last === 47 || last === 58;
+}
+
+function buildProviderLookupIndex(allProviders: Record<string, ProviderConfig>): ProviderLookupIndex {
+  const exactModels = new Map<string, ProviderConfig>();
+  const exactPrefixes = new Map<string, ProviderConfig>();
+  const wildcardPrefixes: PrefixIndexEntry[] = [];
+
+  const values = Object.values(allProviders);
+  // Custom providers take precedence on exact model matches
+  for (const provider of values) {
+    if (!provider.isCustom || !provider.models) continue;
+    for (const m of provider.models) {
+      if (m.id) {
+        const key = m.id.toLowerCase();
+        if (!exactModels.has(key)) exactModels.set(key, provider);
+      }
+    }
+  }
+  for (const provider of values) {
+    if (provider.isCustom || !provider.models) continue;
+    for (const m of provider.models) {
+      if (m.id) {
+        const key = m.id.toLowerCase();
+        if (!exactModels.has(key)) exactModels.set(key, provider);
+      }
+    }
+  }
+
+  for (const provider of values) {
+    for (const prefix of provider.modelPrefixes) {
+      const lowerPrefix = prefix.toLowerCase();
+      if (!lowerPrefix) continue;
+      if (isWildcardPrefix(lowerPrefix)) {
+        wildcardPrefixes.push({ lowerPrefix, isWildcard: true, provider });
+      } else {
+        const existing = exactPrefixes.get(lowerPrefix);
+        if (!existing) exactPrefixes.set(lowerPrefix, provider);
+      }
+    }
+  }
+  // Sort longest wildcard prefix first so first match wins in O(W)
+  wildcardPrefixes.sort((a, b) => b.lowerPrefix.length - a.lowerPrefix.length);
+
+  return { exactModels, exactPrefixes, wildcardPrefixes };
+}
+
+const PROVIDERS_CACHE_TTL_MS = 60_000;
+const PROVIDERS_ERROR_TTL_MS = 5_000;
+
 const sharedProvidersCache: {
   providers: Record<string, ProviderConfig> | null;
-  timestamp: number;
+  index: ProviderLookupIndex | null;
+  expiresAt: number;
+  inflight: Promise<Record<string, ProviderConfig>> | null;
 } = ((globalThis as any).__aiRelayProvidersCache ??= {
   providers: null,
-  timestamp: 0,
+  index: null,
+  expiresAt: 0,
+  inflight: null,
 });
 
 export async function getAllProviders(forceRefresh = false): Promise<Record<string, ProviderConfig>> {
   const now = Date.now();
-  if (!forceRefresh && sharedProvidersCache.providers && now - sharedProvidersCache.timestamp < 5000) {
+  const allowSingleflight = !forceRefresh && !isCloudflareSync();
+  if (!forceRefresh && sharedProvidersCache.providers && now < sharedProvidersCache.expiresAt) {
     return sharedProvidersCache.providers;
   }
-  try {
-    const store = getDefaultConfigStore();
-    const custom = await store.getProviders(forceRefresh);
-    const merged = { ...PROVIDERS };
-    for (const [name, config] of Object.entries(custom)) {
-      merged[name] = {
-        ...config,
-        isCustom: true,
-      };
+  if (allowSingleflight && sharedProvidersCache.inflight) {
+    return sharedProvidersCache.inflight;
+  }
+  const loadPromise = (async () => {
+    try {
+      const store = getDefaultConfigStore();
+      const custom = await store.getProviders(forceRefresh);
+      const merged = { ...PROVIDERS };
+      for (const [name, config] of Object.entries(custom)) {
+        merged[name] = {
+          ...config,
+          isCustom: true,
+        };
+      }
+      sharedProvidersCache.providers = merged;
+      sharedProvidersCache.index = buildProviderLookupIndex(merged);
+      sharedProvidersCache.expiresAt = Date.now() + PROVIDERS_CACHE_TTL_MS;
+      return merged;
+    } catch (err) {
+      console.error('[getAllProviders] Error loading custom providers:', err);
+      const fallback = sharedProvidersCache.providers ?? { ...PROVIDERS };
+      sharedProvidersCache.providers = fallback;
+      sharedProvidersCache.index = sharedProvidersCache.index ?? buildProviderLookupIndex(fallback);
+      sharedProvidersCache.expiresAt = Date.now() + PROVIDERS_ERROR_TTL_MS;
+      return fallback;
     }
-    sharedProvidersCache.providers = merged;
-    sharedProvidersCache.timestamp = now;
-    return merged;
-  } catch (err) {
-    console.error('[getAllProviders] Error loading custom providers:', err);
-    sharedProvidersCache.providers = sharedProvidersCache.providers ?? { ...PROVIDERS };
-    sharedProvidersCache.timestamp = now;
-    return sharedProvidersCache.providers;
+  })();
+
+  if (allowSingleflight) {
+    sharedProvidersCache.inflight = loadPromise;
+  }
+  try {
+    return await loadPromise;
+  } finally {
+    if (allowSingleflight && sharedProvidersCache.inflight === loadPromise) {
+      sharedProvidersCache.inflight = null;
+    }
   }
 }
 
 export function clearProvidersCache(): void {
   sharedProvidersCache.providers = null;
-  sharedProvidersCache.timestamp = 0;
+  sharedProvidersCache.index = null;
+  sharedProvidersCache.expiresAt = 0;
+  sharedProvidersCache.inflight = null;
 }
 
 /**
@@ -127,71 +219,58 @@ export function providerSupportsModel(provider: ProviderConfig, lowerModel: stri
 }
 
 /**
+ * Synchronous provider resolution using pre-fetched providers & priority rules
+ * plus the precomputed O(1) exact model index.
+ */
+export function resolveProviderFromData(
+  lowerModel: string,
+  allProviders: Record<string, ProviderConfig>,
+  priorityRules?: PriorityRule[] | null
+): ProviderConfig | null {
+  if (priorityRules && priorityRules.length > 0) {
+    const priorityRule = findMatchingPriorityRule(priorityRules, lowerModel);
+    if (priorityRule) {
+      const preferred = priorityRule.providerOrder.find((providerName) => allProviders[providerName]);
+      if (preferred) return allProviders[preferred];
+    }
+  }
+
+  // Use precomputed index when resolving against the current cached provider table
+  const index =
+    sharedProvidersCache.providers === allProviders && sharedProvidersCache.index
+      ? sharedProvidersCache.index
+      : buildProviderLookupIndex(allProviders);
+
+  const exactModelHit = index.exactModels.get(lowerModel);
+  if (exactModelHit) return exactModelHit;
+
+  const exactPrefixHit = index.exactPrefixes.get(lowerModel);
+  const exactPrefixLen = exactPrefixHit ? lowerModel.length : 0;
+
+  for (let i = 0; i < index.wildcardPrefixes.length; i++) {
+    const entry = index.wildcardPrefixes[i];
+    if (entry.lowerPrefix.length <= exactPrefixLen) break;
+    if (lowerModel.startsWith(entry.lowerPrefix)) {
+      return entry.provider;
+    }
+  }
+
+  return exactPrefixHit ?? null;
+}
+
+/**
  * Resolve which provider a model name belongs to.
  * Automatically resolves aliases before matching.
  * Returns null if no provider matches.
  */
 export async function resolveProvider(model: string): Promise<ProviderConfig | null> {
-  const resolved = await resolveModelAlias(model);
-  const lowerModel = resolved.toLowerCase();
-  let bestProvider: ProviderConfig | null = null;
-  let longestPrefixLength = 0;
-
-  const allProviders = await getAllProviders();
-  try {
-    const store = getDefaultConfigStore();
-    const priorityRule = findMatchingPriorityRule(await store.getPriorityRules(), lowerModel);
-    if (priorityRule) {
-      const preferred = priorityRule.providerOrder.find((providerName) => allProviders[providerName]);
-      if (preferred) return allProviders[preferred];
-    }
-  } catch {
-    // Priority rules are an admin override. If KV/config is unavailable, fall back to legacy prefix matching.
-  }
-
-  const sortedForExact = Object.values(allProviders).sort((a, b) => {
-    const aCustom = a.isCustom ? 1 : 0;
-    const bCustom = b.isCustom ? 1 : 0;
-    return bCustom - aCustom;
-  });
-
-  for (const provider of sortedForExact) {
-    if (provider.models) {
-      for (const m of provider.models) {
-        if (m.id && m.id.toLowerCase() === lowerModel) {
-          return provider;
-        }
-      }
-    }
-  }
-
-  for (const provider of Object.values(allProviders)) {
-    for (const prefix of provider.modelPrefixes) {
-      const lowerPrefix = prefix.toLowerCase();
-      const isWildcard =
-        lowerPrefix.endsWith('-') ||
-        lowerPrefix.endsWith('.') ||
-        lowerPrefix.endsWith('_') ||
-        lowerPrefix.endsWith('/') ||
-        lowerPrefix.endsWith(':');
-      if (isWildcard) {
-        if (lowerModel.startsWith(lowerPrefix)) {
-          if (lowerPrefix.length > longestPrefixLength) {
-            longestPrefixLength = lowerPrefix.length;
-            bestProvider = provider;
-          }
-        }
-      } else {
-        if (lowerModel === lowerPrefix) {
-          if (lowerPrefix.length > longestPrefixLength) {
-            longestPrefixLength = lowerPrefix.length;
-            bestProvider = provider;
-          }
-        }
-      }
-    }
-  }
-  return bestProvider;
+  const store = getDefaultConfigStore();
+  const [resolved, allProviders, priorityRules] = await Promise.all([
+    resolveModelAlias(model),
+    getAllProviders(),
+    store.getPriorityRules().catch(() => [] as PriorityRule[]),
+  ]);
+  return resolveProviderFromData(resolved.toLowerCase(), allProviders, priorityRules);
 }
 
 /**
@@ -234,18 +313,26 @@ export function resolveUpstreamModel(model: string, provider: ProviderConfig): s
  * may live at the root or under `/v1` — so we leave those untouched and let the
  * key-test route probe both candidates (see getFallbackOpenAIUrl).
  */
+const normalizedBaseCache = new Map<string, string>();
+
 export function normalizeUpstreamBase(base: string): string {
+  const cached = normalizedBaseCache.get(base);
+  if (cached !== undefined) return cached;
+
   const trimmed = base.trim().replace(/\/+$/, '');
+  let result = trimmed;
   try {
     const url = new URL(trimmed);
     if (!url.pathname || url.pathname === '/') {
       url.pathname = '/v1';
-      return url.toString().replace(/\/+$/, '');
+      result = url.toString().replace(/\/+$/, '');
     }
   } catch {
-    return trimmed;
+    result = trimmed;
   }
-  return trimmed;
+  if (normalizedBaseCache.size >= 128) normalizedBaseCache.clear();
+  normalizedBaseCache.set(base, result);
+  return result;
 }
 
 function resolveProviderBase(provider: ProviderConfig): string {

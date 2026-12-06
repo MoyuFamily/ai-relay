@@ -14,6 +14,7 @@ import { getKV } from './admin-config';
 
 export const RUNTIME_SETTINGS_KEY = 'admin:runtime:settings';
 const RUNTIME_SETTINGS_TTL_MS = 60_000;
+const RUNTIME_SETTINGS_ERROR_TTL_MS = 3_000;
 
 export interface RuntimeSettings {
   /** Additional client API keys accepted by `/v1/*` (managed in Admin UI). */
@@ -66,6 +67,8 @@ interface SettingsCacheEntry {
 
 type GlobalWithSettingsCache = typeof globalThis & {
   __aiRelayRuntimeSettingsCache?: SettingsCacheEntry | null;
+  __aiRelayRuntimeSettingsInflight?: Promise<RuntimeSettings> | null;
+  __aiRelayRuntimeSettingsD1KvChecked?: boolean;
 };
 
 export function getCachedRuntimeSettingsSync(): RuntimeSettings {
@@ -88,6 +91,8 @@ function setSettingsCache(data: RuntimeSettings, ttlMs = RUNTIME_SETTINGS_TTL_MS
 export function __resetRuntimeSettingsCacheForTests(): void {
   const g = globalThis as GlobalWithSettingsCache;
   g.__aiRelayRuntimeSettingsCache = null;
+  g.__aiRelayRuntimeSettingsInflight = null;
+  g.__aiRelayRuntimeSettingsD1KvChecked = false;
 }
 
 function parseSettings(raw: unknown): RuntimeSettings {
@@ -177,49 +182,82 @@ function parseSettings(raw: unknown): RuntimeSettings {
 }
 
 export async function getRuntimeSettings(forceRefresh = false): Promise<RuntimeSettings> {
+  const g = globalThis as GlobalWithSettingsCache;
+  // Never share inflight I/O promises across concurrent Cloudflare Worker requests
+  // (violates workerd IoContext isolation). Plain parsed-data cache remains safe.
+  const onCloudflare = isCloudflareSync();
+  const allowSingleflight = !forceRefresh && !onCloudflare;
+
   if (!forceRefresh) {
-    const g = globalThis as GlobalWithSettingsCache;
     const entry = g.__aiRelayRuntimeSettingsCache;
     if (entry && Date.now() < entry.expiresAt) {
       return entry.data;
     }
+    if (allowSingleflight && g.__aiRelayRuntimeSettingsInflight) {
+      return g.__aiRelayRuntimeSettingsInflight;
+    }
   }
 
-  // Prefer strongly-consistent Cloudflare D1 when bound
-  if (isCloudflareSync()) {
-    try {
-      const cfEnv = getCFEnvSync() || (await getCFEnv());
-      if (cfEnv?.DB) {
-        await ensureD1Schema(cfEnv.DB);
-        const row = await cfEnv.DB.prepare('SELECT value FROM config_flags WHERE key = ?')
-          .bind(RUNTIME_SETTINGS_KEY)
-          .first<{ value: string }>();
-        if (row?.value) {
-          const parsed = parseSettings(row.value);
-          setSettingsCache(parsed);
-          return parsed;
+  const loadPromise = (async (): Promise<RuntimeSettings> => {
+    let hadError = false;
+
+    // Prefer strongly-consistent Cloudflare D1 when bound
+    if (onCloudflare) {
+      try {
+        const cfEnv = getCFEnvSync() || (await getCFEnv());
+        if (cfEnv?.DB) {
+          await ensureD1Schema(cfEnv.DB);
+          const row = await cfEnv.DB.prepare('SELECT value FROM config_flags WHERE key = ?')
+            .bind(RUNTIME_SETTINGS_KEY)
+            .first<{ value: string }>();
+          if (row?.value) {
+            const parsed = parseSettings(row.value);
+            g.__aiRelayRuntimeSettingsD1KvChecked = true;
+            setSettingsCache(parsed, RUNTIME_SETTINGS_TTL_MS);
+            return parsed;
+          }
+          // D1 succeeded with no row: check KV once per isolate for KV→D1 migration compatibility,
+          // then avoid repeated dual-reads on subsequent TTL refreshes.
+          if (g.__aiRelayRuntimeSettingsD1KvChecked && !forceRefresh) {
+            setSettingsCache({}, RUNTIME_SETTINGS_TTL_MS);
+            return {};
+          }
+          g.__aiRelayRuntimeSettingsD1KvChecked = true;
         }
+      } catch {
+        hadError = true;
+        // Fall through to KV only when D1 read failed
+      }
+    }
+
+    try {
+      const kv = await getKV();
+      if (kv) {
+        const raw = await kv.get(RUNTIME_SETTINGS_KEY);
+        const parsed = parseSettings(raw);
+        setSettingsCache(parsed, RUNTIME_SETTINGS_TTL_MS);
+        return parsed;
       }
     } catch {
-      // Fall through to KV
+      hadError = true;
+      // Non-fatal: fall back to empty overrides (env defaults)
     }
-  }
 
+    // Cache clean empty results for 60s, but transient read errors for only 3s.
+    setSettingsCache({}, hadError ? RUNTIME_SETTINGS_ERROR_TTL_MS : RUNTIME_SETTINGS_TTL_MS);
+    return {};
+  })();
+
+  if (allowSingleflight) {
+    g.__aiRelayRuntimeSettingsInflight = loadPromise;
+  }
   try {
-    const kv = await getKV();
-    if (kv) {
-      const raw = await kv.get(RUNTIME_SETTINGS_KEY);
-      const parsed = parseSettings(raw);
-      const isEmpty = Object.keys(parsed).length === 0;
-      setSettingsCache(parsed, isEmpty ? 3_000 : RUNTIME_SETTINGS_TTL_MS);
-      return parsed;
+    return await loadPromise;
+  } finally {
+    if (allowSingleflight && g.__aiRelayRuntimeSettingsInflight === loadPromise) {
+      g.__aiRelayRuntimeSettingsInflight = null;
     }
-  } catch {
-    // Non-fatal: fall back to empty overrides (env defaults)
   }
-
-  setSettingsCache({}, 3_000);
-  return {};
 }
 
 export function validateRuntimeSettingsPatch(input: Record<string, unknown>): RuntimeSettings {

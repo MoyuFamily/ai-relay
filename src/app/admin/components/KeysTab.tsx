@@ -1,10 +1,12 @@
 'use client';
 
 import React from 'react';
+import dynamic from 'next/dynamic';
 import type { AdminData } from '../types';
 import ProviderTable from './ProviderTable';
 import ProviderConfigEditor from './ProviderConfigEditor';
-import CustomProviderModal from './CustomProviderModal';
+
+const CustomProviderModal = dynamic(() => import('./CustomProviderModal'), { ssr: false });
 
 interface KeysTabProps {
   data: AdminData;
@@ -220,19 +222,21 @@ export default function KeysTab(props: KeysTabProps) {
         onDeleteCustomProvider={onDeleteCustomProvider}
       />
 
-      <CustomProviderModal
-        data={data}
-        lang={lang}
-        t={t}
-        customProviderModalOpen={customProviderModalOpen}
-        setCustomProviderModalOpen={setCustomProviderModalOpen}
-        editingCustomProvider={editingCustomProvider}
-        setEditingCustomProvider={setEditingCustomProvider}
-        onSaveCustomProvider={onSaveCustomProvider}
-        onTestCustomProvider={onTestCustomProvider}
-        onFetchProviderModels={onFetchProviderModels}
-        providerKeys={providerKeys}
-      />
+      {customProviderModalOpen && (
+        <CustomProviderModal
+          data={data}
+          lang={lang}
+          t={t}
+          customProviderModalOpen={customProviderModalOpen}
+          setCustomProviderModalOpen={setCustomProviderModalOpen}
+          editingCustomProvider={editingCustomProvider}
+          setEditingCustomProvider={setEditingCustomProvider}
+          onSaveCustomProvider={onSaveCustomProvider}
+          onTestCustomProvider={onTestCustomProvider}
+          onFetchProviderModels={onFetchProviderModels}
+          providerKeys={providerKeys}
+        />
+      )}
     </div>
   );
 }

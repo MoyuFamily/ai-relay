@@ -7,11 +7,23 @@
 import type { RequestLogStore, RequestLogEntry, RequestLogFilters } from './types';
 import { getDbOrNull, getPostgresSqlOrNull } from '@/lib/db/client';
 import { ensureSelfHostedPostgresSchema } from '@/lib/db/self-hosted-schema';
-import { requestLogs } from '@/lib/db/schema';
+import { requestLogs, configFlags } from '@/lib/db/schema';
 import { getCachedRuntimeSettingsSync } from '@/lib/admin/runtime-settings';
-import { desc, eq, and, sql } from 'drizzle-orm';
+import { desc, eq, and, gt, sql } from 'drizzle-orm';
 
 const DEFAULT_MAX_ENTRIES = 500;
+const CAPTURE_CACHE_TTL_MS = 15_000;
+const PRUNE_INTERVAL = 10;
+
+interface SharedPgLogStoreState {
+  captureCache: { enabled: boolean; expiresAt: number } | null;
+  appendsSincePrune: number;
+}
+
+const sharedPgLogState: SharedPgLogStoreState = ((globalThis as any).__aiRelayPgLogStoreState ??= {
+  captureCache: null,
+  appendsSincePrune: 0,
+});
 
 async function ensureReadyDb() {
   const sqlClient = getPostgresSqlOrNull();
@@ -54,8 +66,12 @@ export class PostgresRequestLogStore implements RequestLogStore {
         diagnostic: log.diagnostic ?? null,
       });
 
-      // Prune old entries if we exceed maxEntries
-      await this.pruneIfNeeded(db);
+      // Periodically prune old entries (matching KV/D1 PRUNE_INTERVAL=10)
+      sharedPgLogState.appendsSincePrune++;
+      if (sharedPgLogState.appendsSincePrune >= PRUNE_INTERVAL) {
+        sharedPgLogState.appendsSincePrune = 0;
+        await this.pruneIfNeeded(db);
+      }
     } catch (err) {
       // Non-critical: log append failures don't block the request
       console.error('[PostgresRequestLogStore] append failed:', err);
@@ -117,11 +133,14 @@ export class PostgresRequestLogStore implements RequestLogStore {
   }
 
   async isCaptureEnabled(): Promise<boolean> {
+    const cached = sharedPgLogState.captureCache;
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.enabled;
+    }
+
     try {
       const db = await ensureReadyDb();
       if (!db) return false;
-      const { configFlags } = await import('../../db/schema');
-      const { eq, and, gt, sql } = await import('drizzle-orm');
 
       const flag = await db
         .select()
@@ -134,7 +153,12 @@ export class PostgresRequestLogStore implements RequestLogStore {
         )
         .limit(1);
 
-      return flag.length > 0 && flag[0].value === '1';
+      const enabled = flag.length > 0 && flag[0].value === '1';
+      sharedPgLogState.captureCache = {
+        enabled,
+        expiresAt: Date.now() + CAPTURE_CACHE_TTL_MS,
+      };
+      return enabled;
     } catch {
       return false;
     }
@@ -144,8 +168,6 @@ export class PostgresRequestLogStore implements RequestLogStore {
     try {
       const db = await ensureReadyDb();
       if (!db) return;
-      const { configFlags } = await import('../../db/schema');
-      const { sql } = await import('drizzle-orm');
 
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
@@ -156,6 +178,10 @@ export class PostgresRequestLogStore implements RequestLogStore {
         ON CONFLICT (key) DO UPDATE
         SET value = '1', expires_at = ${expiresAt}, updated_at = NOW()
       `);
+      sharedPgLogState.captureCache = {
+        enabled: ttlSeconds > 0,
+        expiresAt: Math.min(Date.now() + CAPTURE_CACHE_TTL_MS, expiresAt.getTime()),
+      };
     } catch (err) {
       console.error('[PostgresRequestLogStore] enableCapture failed:', err);
     }
@@ -172,21 +198,13 @@ export class PostgresRequestLogStore implements RequestLogStore {
   private async pruneIfNeeded(db: any): Promise<void> {
     try {
       const maxEntries = this.getMaxEntries();
-      // Count total entries
-      const [{ count }] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(requestLogs);
-
-      if (count <= maxEntries) return;
-
-      // Delete oldest entries beyond maxEntries
-      const toDelete = count - maxEntries;
+      // Single-query prune using OFFSET — avoids a separate full-table COUNT(*) scan.
       await db.execute(sql`
         DELETE FROM ${requestLogs}
         WHERE id IN (
           SELECT id FROM ${requestLogs}
-          ORDER BY timestamp ASC
-          LIMIT ${toDelete}
+          ORDER BY timestamp DESC
+          OFFSET ${maxEntries}
         )
       `);
     } catch {

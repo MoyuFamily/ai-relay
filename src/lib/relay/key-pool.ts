@@ -4,12 +4,16 @@
 
 import type { ApiKey, KeyPool, ProviderConfig } from '../providers/types';
 import { getCachedRuntimeSettingsSync } from '../admin/runtime-settings';
+import { getDefaultConfigStore } from '../config-store';
+import { isCloudflareSync, runAfterResponse } from '../cf-env';
 
 interface SharedKeyPoolState {
   keyPools: Map<string, KeyPool>;
   cooldowns: Map<string, number>;
   lastManagedVersionCheck: Map<string, number>;
   knownManagedVersions: Map<string, number>;
+  inflightInit: Map<string, Promise<KeyPool>>;
+  inflightVersionCheck: Set<string>;
 }
 
 const sharedState: SharedKeyPoolState = ((globalThis as any).__aiRelayKeyPoolState ??= {
@@ -17,7 +21,11 @@ const sharedState: SharedKeyPoolState = ((globalThis as any).__aiRelayKeyPoolSta
   cooldowns: new Map<string, number>(),
   lastManagedVersionCheck: new Map<string, number>(),
   knownManagedVersions: new Map<string, number>(),
+  inflightInit: new Map<string, Promise<KeyPool>>(),
+  inflightVersionCheck: new Set<string>(),
 });
+sharedState.inflightInit ??= new Map<string, Promise<KeyPool>>();
+sharedState.inflightVersionCheck ??= new Set<string>();
 
 /** In-memory key pools (shared across route bundles in the same runtime isolate/process) */
 const keyPools = sharedState.keyPools;
@@ -86,7 +94,6 @@ function parseKeys(envValue: string | undefined, provider: string): ApiKey[] {
  */
 async function loadManagedKeys(providerName: string, forceRefresh = false): Promise<ApiKey[] | null | undefined> {
   try {
-    const { getDefaultConfigStore } = await import('../config-store');
     const store = getDefaultConfigStore();
     const managed = await store.getProviderKeys(providerName, forceRefresh, { throwOnError: true });
     if (managed === undefined) return undefined;
@@ -105,7 +112,6 @@ async function loadManagedKeys(providerName: string, forceRefresh = false): Prom
 
 async function loadManagedKeysVersion(providerName: string, forceRefresh = false): Promise<number | undefined> {
   try {
-    const { getDefaultConfigStore } = await import('../config-store');
     const store = getDefaultConfigStore();
     const version = store.getProviderKeysVersion
       ? await store.getProviderKeysVersion(providerName, { forceRefresh, throwOnError: true })
@@ -131,68 +137,106 @@ function initKeyPool(config: ProviderConfig): KeyPool {
   return pool;
 }
 
+async function refreshKeyPoolVersionInBackground(config: ProviderConfig): Promise<void> {
+  if (sharedState.inflightVersionCheck.has(config.name)) return;
+  sharedState.inflightVersionCheck.add(config.name);
+  try {
+    const remoteVersion = await loadManagedKeysVersion(config.name, true);
+    if (remoteVersion !== undefined) {
+      const knownVersion = knownManagedVersions.get(config.name) || 0;
+      if (remoteVersion > knownVersion) {
+        const managed = await loadManagedKeys(config.name, true);
+        if (managed !== undefined) {
+          // Re-read current pool and re-check version so we never mutate an orphaned pool
+          // or regress a newer version set by updateMemoryKeyPool/getKeyPool(forceRefresh).
+          const latestKnown = knownManagedVersions.get(config.name) || 0;
+          if (remoteVersion >= latestKnown) {
+            const currentPool = keyPools.get(config.name);
+            const nextKeys = managed ?? parseKeys(process.env[config.envKeyField], config.name);
+            if (currentPool) {
+              currentPool.keys = nextKeys;
+            } else {
+              keyPools.set(config.name, { provider: config.name, keys: nextKeys, counter: 0 });
+            }
+            knownManagedVersions.set(config.name, remoteVersion);
+            lastManagedVersionCheck.set(config.name, Date.now());
+          }
+        }
+      } else {
+        lastManagedVersionCheck.set(config.name, Date.now());
+      }
+    }
+  } catch {
+    // Keep current state on error and retry later
+  } finally {
+    sharedState.inflightVersionCheck.delete(config.name);
+  }
+}
+
 /**
  * Get the key pool for a provider, initializing if needed.
  * Checks KV for managed keys first; falls back to env vars.
+ * Uses stale-while-revalidate for periodic version checks and singleflight
+ * deduplication on cold starts (off Cloudflare to respect workerd IoContext isolation).
  */
 export async function getKeyPool(config: ProviderConfig, forceRefresh = false): Promise<KeyPool> {
   const existing = keyPools.get(config.name);
   if (existing && !forceRefresh) {
     const lastCheck = lastManagedVersionCheck.get(config.name) || 0;
     if (Date.now() - lastCheck > keyVersionCheckTtlMs()) {
-      try {
-        const remoteVersion = await loadManagedKeysVersion(config.name, true);
-        if (remoteVersion !== undefined) {
-          const knownVersion = knownManagedVersions.get(config.name) || 0;
-          if (remoteVersion !== knownVersion) {
-            const managed = await loadManagedKeys(config.name, true);
-            if (managed !== undefined) {
-              if (managed) {
-                existing.keys = managed;
-              } else {
-                existing.keys = parseKeys(process.env[config.envKeyField], config.name);
-              }
-              knownManagedVersions.set(config.name, remoteVersion);
-              lastManagedVersionCheck.set(config.name, Date.now());
-            }
-          } else {
-            lastManagedVersionCheck.set(config.name, Date.now());
-          }
-        }
-      } catch {
-        // Keep current state on error and retry later
-      }
+      // Stale-while-revalidate: serve existing pool immediately and refresh in background.
+      runAfterResponse(() => refreshKeyPoolVersionInBackground(config));
     }
     return existing;
   }
-  // First call or force refresh — try managed keys, then env vars
-  try {
-    const [managed, version] = await Promise.all([
-      loadManagedKeys(config.name, forceRefresh),
-      loadManagedKeysVersion(config.name, forceRefresh),
-    ]);
-    if (managed !== undefined && version !== undefined) {
-      if (managed) {
-        const pool: KeyPool = { provider: config.name, keys: managed, counter: 0 };
-        keyPools.set(config.name, pool);
+
+  // Singleflight deduplication on Node/Vercel (disabled on CF Workers to respect IoContext)
+  const allowSingleflight = !forceRefresh && !isCloudflareSync();
+  if (allowSingleflight) {
+    const pending = sharedState.inflightInit.get(config.name);
+    if (pending) return pending;
+  }
+
+  const initPromise = (async (): Promise<KeyPool> => {
+    try {
+      const [managed, version] = await Promise.all([
+        loadManagedKeys(config.name, forceRefresh),
+        loadManagedKeysVersion(config.name, forceRefresh),
+      ]);
+      if (managed !== undefined && version !== undefined) {
+        if (managed) {
+          const pool: KeyPool = { provider: config.name, keys: managed, counter: 0 };
+          keyPools.set(config.name, pool);
+          knownManagedVersions.set(config.name, version);
+          lastManagedVersionCheck.set(config.name, Date.now());
+          return pool;
+        }
+        const pool = initKeyPool(config);
         knownManagedVersions.set(config.name, version);
         lastManagedVersionCheck.set(config.name, Date.now());
         return pool;
       }
-      const pool = initKeyPool(config);
-      knownManagedVersions.set(config.name, version);
-      lastManagedVersionCheck.set(config.name, Date.now());
-      return pool;
+    } catch {
+      // fall through to fallback
     }
-  } catch {
-    // fall through to fallback
-  }
 
-  // Fallback to env keys or existing pool if it's already there
-  if (existing) return existing;
-  const pool = initKeyPool(config);
-  lastManagedVersionCheck.set(config.name, Date.now());
-  return pool;
+    // Fallback to env keys or existing pool if it's already there
+    if (existing) return existing;
+    const pool = initKeyPool(config);
+    lastManagedVersionCheck.set(config.name, Date.now());
+    return pool;
+  })();
+
+  if (allowSingleflight) {
+    sharedState.inflightInit.set(config.name, initPromise);
+  }
+  try {
+    return await initPromise;
+  } finally {
+    if (allowSingleflight && sharedState.inflightInit.get(config.name) === initPromise) {
+      sharedState.inflightInit.delete(config.name);
+    }
+  }
 }
 
 /**
@@ -308,4 +352,6 @@ export function __resetKeyPoolsForTests(): void {
   cooldowns.clear();
   lastManagedVersionCheck.clear();
   knownManagedVersions.clear();
+  sharedState.inflightInit.clear();
+  sharedState.inflightVersionCheck.clear();
 }

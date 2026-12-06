@@ -21,9 +21,10 @@
     "db:studio": "drizzle-kit studio",
     "test": "vitest run",
     "test:watch": "vitest",
+    "build:cli": "node scripts/build-cli.mjs",
     "ci:local": "bash scripts/ci-local.sh",
-    "cli": "npx -y tsx cli/index.ts",
-    "local:start": "npx -y tsx cli/index.ts local:start"
+    "cli": "node cli/bin.mjs",
+    "local:start": "node cli/bin.mjs local:start"
   },
   "dependencies": {
     "@vercel/kv": "^1.0.1",

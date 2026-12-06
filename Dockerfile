@@ -17,8 +17,9 @@ RUN corepack enable
 # ── Stage 1: Install dependencies ────────────────────────────
 FROM base AS deps
 WORKDIR /app
+ENV PNPM_STORE_DIR=/pnpm/store
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 
 # ── Stage 2: Build standalone Next.js server ─────────────────
 FROM base AS builder
@@ -29,7 +30,8 @@ ARG COMMIT_SHA=""
 ENV COMMIT_SHA=${COMMIT_SHA}
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NEXT_STANDALONE=1
-RUN pnpm run build
+ENV SKIP_NEXT_CHECKS=1
+RUN --mount=type=cache,id=nextjs,target=/app/.next/cache pnpm run build
 
 # ── Stage 3: Minimal non-root production runner ──────────────
 FROM node:22-alpine AS runner

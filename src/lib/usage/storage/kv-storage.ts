@@ -105,24 +105,33 @@ interface AdminCacheEntry {
   expiresAt: number;
 }
 
-const _adminCache = new Map<string, AdminCacheEntry>();
+interface SharedUsageAdminCache {
+  map: Map<string, AdminCacheEntry>;
+  lastCleanup: number;
+}
+
+const sharedAdminCache: SharedUsageAdminCache = ((globalThis as any).__aiRelayUsageAdminCache ??= {
+  map: new Map<string, AdminCacheEntry>(),
+  lastCleanup: 0,
+});
+
+const _adminCache = sharedAdminCache.map;
 const ADMIN_CACHE_TTL_MS = 30_000;
 const TREND_CACHE_TTL_MS = 120_000;
 const QUOTA_CACHE_TTL_MS = 30_000;
 const ADMIN_CACHE_CLEANUP_INTERVAL_MS = 60_000;
 const ADMIN_CACHE_MAX_ENTRIES = 500;
-let lastAdminCacheCleanup = 0;
 
 function pruneAdminCache(now = Date.now(), force = false): void {
   if (
     !force &&
-    now - lastAdminCacheCleanup < ADMIN_CACHE_CLEANUP_INTERVAL_MS &&
+    now - sharedAdminCache.lastCleanup < ADMIN_CACHE_CLEANUP_INTERVAL_MS &&
     _adminCache.size <= ADMIN_CACHE_MAX_ENTRIES
   ) {
     return;
   }
 
-  lastAdminCacheCleanup = now;
+  sharedAdminCache.lastCleanup = now;
   for (const [key, entry] of _adminCache.entries()) {
     if (now >= entry.expiresAt) {
       _adminCache.delete(key);
@@ -173,6 +182,7 @@ function clearUsageReadCaches(): void {
     }
     if (
       key.startsWith('globalUsage:') ||
+      key.startsWith('monthlyUsage:') ||
       key.startsWith('usageTrend:') ||
       key.startsWith('quota:') ||
       key.startsWith('errorStats:') ||
@@ -187,7 +197,7 @@ function clearUsageReadCaches(): void {
 export const __usageStorageCacheForTests = {
   clear(): void {
     _adminCache.clear();
-    lastAdminCacheCleanup = 0;
+    sharedAdminCache.lastCleanup = 0;
   },
   set(key: string, data: unknown, ttlMs = ADMIN_CACHE_TTL_MS): void {
     setCache(key, data, ttlMs);
@@ -1059,8 +1069,12 @@ export class KVUsageStorage implements UsageStorage {
       // Ignore config loading errors, fall back to env variables.
     }
 
+    if (!dailyLimit && !monthlyLimit) {
+      return { allowed: true, dailyUsed: 0, dailyLimit, monthlyUsed: 0, monthlyLimit, isOverride };
+    }
+
     const kv = await getKV();
-    if (!kv || (!dailyLimit && !monthlyLimit)) {
+    if (!kv) {
       return { allowed: true, dailyUsed: 0, dailyLimit, monthlyUsed: 0, monthlyLimit, isOverride };
     }
 

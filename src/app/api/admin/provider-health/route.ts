@@ -27,6 +27,10 @@ export async function GET(request: NextRequest) {
   const usageStorage = await createUsageStorage();
   const url = new URL(request.url);
   const forceRefresh = url.searchParams.get('refresh') === '1';
+  const rawHistoryLimit = Number(url.searchParams.get('historyLimit'));
+  const historyLimit = Number.isFinite(rawHistoryLimit) && rawHistoryLimit >= 1
+    ? Math.min(336, Math.floor(rawHistoryLimit))
+    : undefined;
   const providers = await getAllProviders(forceRefresh);
   await initAllKeyPools(providers, forceRefresh);
   const keyStats = getKeyPoolStats();
@@ -35,7 +39,7 @@ export async function GET(request: NextRequest) {
   const [errorStats, keyErrors, persistedHealth] = await Promise.all([
     usageStorage.getErrorStats(),
     usageStorage.getKeyErrors(),
-    getProviderHealthSnapshot(providerIds),
+    getProviderHealthSnapshot(providerIds, { forceRefresh, historyLimit }),
   ]);
   const persistedById = new Map(persistedHealth.providers.map((item) => [item.id, item]));
 

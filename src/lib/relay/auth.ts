@@ -2,14 +2,16 @@
 // AI API Relay — Auth Validation (Edge / CF Workers / Node)
 // ============================================================
 
+const SHARED_TEXT_ENCODER = new TextEncoder();
+const SHARED_TEXT_DECODER = new TextDecoder();
+
 /**
  * Constant-time string comparison compatible with Edge, Cloudflare Workers,
  * and Node.js without requiring `node:crypto`.
  */
 export function constantTimeEqual(a: string, b: string): boolean {
-  const encoder = new TextEncoder();
-  const aBytes = encoder.encode(a);
-  const bBytes = encoder.encode(b);
+  const aBytes = SHARED_TEXT_ENCODER.encode(a);
+  const bBytes = SHARED_TEXT_ENCODER.encode(b);
   const maxLen = Math.max(aBytes.length, bBytes.length);
   let diff = aBytes.length ^ bBytes.length;
   for (let i = 0; i < maxLen; i++) {
@@ -32,7 +34,7 @@ function base64urlEncode(str: string): string {
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(str, 'utf8').toString('base64url');
   }
-  const bytes = new TextEncoder().encode(str);
+  const bytes = SHARED_TEXT_ENCODER.encode(str);
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
@@ -56,10 +58,10 @@ function base64urlDecode(str: string): string {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new TextDecoder().decode(bytes);
+  return SHARED_TEXT_DECODER.decode(bytes);
 }
 
-import { getBootstrappedApiKey, getEffectiveRelayApiKeys } from '../admin/bootstrap-auth';
+import { getBootstrappedApiKey, getEffectiveRelayApiKeys, getEnvRelayApiKeys } from '../admin/bootstrap-auth';
 
 /**
  * Get the signing secret for generating/validating temporary keys.
@@ -92,26 +94,42 @@ async function getSigningSecret(): Promise<string | null> {
   return null;
 }
 
+const hmacKeyCache: Map<string, Promise<CryptoKey>> = ((globalThis as any).__aiRelayHmacKeyCache ??= new Map());
+
+function getHmacKey(secret: string): Promise<CryptoKey> {
+  let cached = hmacKeyCache.get(secret);
+  if (!cached) {
+    if (hmacKeyCache.size >= 8) {
+      hmacKeyCache.clear();
+    }
+    const secretData = SHARED_TEXT_ENCODER.encode(secret);
+    cached = crypto.subtle
+      .importKey('raw', secretData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+      .catch((err) => {
+        if (hmacKeyCache.get(secret) === cached) {
+          hmacKeyCache.delete(secret);
+        }
+        throw err;
+      });
+    hmacKeyCache.set(secret, cached);
+  }
+  return cached;
+}
+
 /**
  * Sign payload using HMAC-SHA256. Works in Edge, Cloudflare Workers, and Node.js.
  */
 async function signPayload(payloadStr: string, secret: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const secretData = encoder.encode(secret);
-  const payloadData = encoder.encode(payloadStr);
-
-  const key = await crypto.subtle.importKey(
-    'raw',
-    secretData,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  const payloadData = SHARED_TEXT_ENCODER.encode(payloadStr);
+  const key = await getHmacKey(secret);
   const signature = await crypto.subtle.sign('HMAC', key, payloadData);
 
-  return Array.from(new Uint8Array(signature))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  const bytes = new Uint8Array(signature);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
 }
 
 /**
@@ -187,6 +205,12 @@ export async function validateAuth(request: Request): Promise<boolean> {
 
   if (token.startsWith('sk-relay-temp-')) {
     return await validateTempKey(token);
+  }
+
+  // Fast path: check env RELAY_API_KEY without blocking on runtime-settings storage I/O.
+  const envKeys = getEnvRelayApiKeys();
+  if (envKeys.length > 0 && constantTimeIncludes(envKeys, token)) {
+    return true;
   }
 
   const validKeys = await getEffectiveRelayApiKeys();

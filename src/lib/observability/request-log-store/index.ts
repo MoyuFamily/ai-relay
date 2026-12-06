@@ -14,20 +14,23 @@ import {
   shouldUseSelfHostedPostgres,
 } from '@/lib/config/env';
 
-// Test override — when set, takes precedence over environment detection.
-let _override: RequestLogStore | null = null;
+// Shared across route bundles via globalThis so capture-flag caches,
+// prune counters, and in-memory log stores stay consistent across /v1/* and /api/admin/*.
+interface SharedRequestLogStoreState {
+  override: RequestLogStore | null;
+  d1Store: D1RequestLogStore | null;
+  kvStore: KVRequestLogStore | null;
+  pgStore: PostgresRequestLogStore | null;
+  memStore: MemoryRequestLogStore | null;
+}
 
-// Per-type instances. These are cached individually (not as a single
-// "_defaultStore") so the backend is re-selected on every call while each
-// store keeps a stable instance. This matters most for the in-memory store,
-// whose logs live in the instance itself — caching it preserves them across
-// calls. The D1/KV/Postgres stores are effectively stateless across requests
-// (every method re-resolves its connection), while preserving in-isolate
-// capture-flag caches and append counters.
-let _d1Store: D1RequestLogStore | null = null;
-let _kvStore: KVRequestLogStore | null = null;
-let _pgStore: PostgresRequestLogStore | null = null;
-let _memStore: MemoryRequestLogStore | null = null;
+const logStoreState: SharedRequestLogStoreState = ((globalThis as any).__aiRelayRequestLogStoreState ??= {
+  override: null,
+  d1Store: null,
+  kvStore: null,
+  pgStore: null,
+  memStore: null,
+});
 
 /**
  * Get the default request log store based on environment.
@@ -44,7 +47,7 @@ let _memStore: MemoryRequestLogStore | null = null;
  * - Fallback (dev/test, no backend): In-memory
  */
 export function getDefaultRequestLogStore(): RequestLogStore {
-  if (_override) return _override;
+  if (logStoreState.override) return logStoreState.override;
 
   // Cloudflare Pages/Workers: prefer D1 when bound to stay off CF KV's
   // 1,000 writes/deletes/lists daily Free Tier ceiling; fall back to CF KV
@@ -59,17 +62,17 @@ export function getDefaultRequestLogStore(): RequestLogStore {
       cfEnv = null;
     }
     if (cfEnv?.DB) {
-      return (_d1Store ??= new D1RequestLogStore());
+      return (logStoreState.d1Store ??= new D1RequestLogStore());
     }
-    return (_kvStore ??= new KVRequestLogStore());
+    return (logStoreState.kvStore ??= new KVRequestLogStore());
   }
   // VPS/Server: Postgres (takes precedence over default Docker RELAY_DATA_DIR)
   if (shouldUseSelfHostedPostgres()) {
-    return (_pgStore ??= new PostgresRequestLogStore());
+    return (logStoreState.pgStore ??= new PostgresRequestLogStore());
   }
   // Explicit self-hosted persistent disk storage
   if (hasExplicitFileStorageEnv() && !process.env.VERCEL && !process.env.CF_PAGES) {
-    return (_kvStore ??= new KVRequestLogStore());
+    return (logStoreState.kvStore ??= new KVRequestLogStore());
   }
   // Vercel / external KV / self-hosted production disk KV
   if (
@@ -78,28 +81,28 @@ export function getDefaultRequestLogStore(): RequestLogStore {
     getRedisRestConfig() ||
     (process.env.NODE_ENV === 'production' && !process.env.VITEST && process.env.NEXT_PHASE !== 'phase-production-build')
   ) {
-    return (_kvStore ??= new KVRequestLogStore());
+    return (logStoreState.kvStore ??= new KVRequestLogStore());
   }
   // Fallback: in-memory (dev/test)
-  return (_memStore ??= new MemoryRequestLogStore());
+  return (logStoreState.memStore ??= new MemoryRequestLogStore());
 }
 
 /**
  * Override the default store (useful for testing).
  */
 export function setDefaultRequestLogStore(store: RequestLogStore): void {
-  _override = store;
+  logStoreState.override = store;
 }
 
 /**
  * Reset all cached stores and any override (test helper).
  */
 export function __resetDefaultRequestLogStore(): void {
-  _override = null;
-  _d1Store = null;
-  _kvStore = null;
-  _pgStore = null;
-  _memStore = null;
+  logStoreState.override = null;
+  logStoreState.d1Store = null;
+  logStoreState.kvStore = null;
+  logStoreState.pgStore = null;
+  logStoreState.memStore = null;
 }
 
 export * from './types';

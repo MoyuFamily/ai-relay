@@ -11,21 +11,31 @@ import { RELAY_MANAGED_HEADERS } from './header-policy';
 export function transformToAnthropic(body: ChatCompletionRequest): Record<string, unknown> {
   const { messages, model, max_tokens, temperature, top_p, stream, stop } = body;
 
-  // Extract system message
-  const systemMsg = messages.find((m) => m.role === 'system');
-  const nonSystemMsgs = messages.filter((m) => m.role !== 'system');
+  // Extract first system message and transform non-system messages in a single pass
+  let systemContent: unknown;
+  const transformedMessages: Array<{ role: 'assistant' | 'user'; content: unknown }> = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'system') {
+      if (systemContent === undefined && m.content) {
+        systemContent = m.content;
+      }
+      continue;
+    }
+    transformedMessages.push({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content || '',
+    });
+  }
 
   const anthropicBody: Record<string, unknown> = {
     model,
     max_tokens: max_tokens || 4096,
-    messages: nonSystemMsgs.map((m) => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: m.content || '',
-    })),
+    messages: transformedMessages,
   };
 
-  if (systemMsg?.content) {
-    anthropicBody.system = systemMsg.content;
+  if (systemContent) {
+    anthropicBody.system = systemContent;
   }
   if (temperature !== undefined) anthropicBody.temperature = temperature;
   if (top_p !== undefined) anthropicBody.top_p = top_p;
@@ -101,30 +111,6 @@ function defaultUserAgent(headerFormat: 'openai' | 'anthropic' | 'azure'): strin
   );
 }
 
-function setHeaderCaseInsensitive(
-  headers: Record<string, string>,
-  name: string,
-  value: string
-): void {
-  const lowerName = name.toLowerCase();
-  for (const existingName of Object.keys(headers)) {
-    if (existingName !== name && existingName.toLowerCase() === lowerName) {
-      delete headers[existingName];
-    }
-  }
-  headers[name] = value;
-}
-
-/**
- * Build upstream request headers based on provider format.
- *
- * `passthroughHeaders` carries client headers that should reach the upstream
- * unchanged. For Anthropic upstreams, this includes anthropic-beta, x-app,
- * x-claude-code-session-id, x-stainless-*, anthropic-dangerous-direct-browser-access,
- * etc. — all headers that help the upstream identify client context and enable features.
- * For OpenAI/Azure upstreams, passthroughHeaders are still forwarded (e.g. for
- * x-stainless-* SDK tracking), but Anthropic-specific headers are harmless noise.
- */
 export function buildHeaders(
   headerFormat: 'openai' | 'anthropic' | 'azure',
   apiKey: string,
@@ -136,29 +122,43 @@ export function buildHeaders(
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
+  const lowerToOriginal: Record<string, string> = {
+    'content-type': 'Content-Type',
+  };
 
   if (headerFormat === 'anthropic') {
     headers['x-api-key'] = apiKey;
     headers['anthropic-version'] = '2023-06-01';
+    lowerToOriginal['x-api-key'] = 'x-api-key';
+    lowerToOriginal['anthropic-version'] = 'anthropic-version';
   } else if (headerFormat === 'azure') {
     headers['api-key'] = apiKey;
+    lowerToOriginal['api-key'] = 'api-key';
   } else {
     headers['Authorization'] = `Bearer ${apiKey}`;
+    lowerToOriginal['authorization'] = 'Authorization';
   }
 
   if (isStream) {
     headers['Accept'] = 'text/event-stream';
+    lowerToOriginal['accept'] = 'Accept';
   }
 
-  // Forward client-supplied headers to the upstream. Relay-managed headers are
-  // rejected here as a second line of defense in case a caller bypasses the
-  // route-level collector. Other headers are assigned case-insensitively so an
+  // Forward client-supplied headers to the upstream in O(H) time. Relay-managed
+  // headers are rejected here as a second line of defense in case a caller bypasses
+  // the route-level collector. Other headers are assigned case-insensitively so an
   // intentional override such as anthropic-version cannot become a duplicate.
   if (passthroughHeaders) {
     for (const [name, value] of Object.entries(passthroughHeaders)) {
-      if (value && !RELAY_MANAGED_HEADERS.has(name.toLowerCase())) {
-        setHeaderCaseInsensitive(headers, name, value);
+      if (!value) continue;
+      const lower = name.toLowerCase();
+      if (RELAY_MANAGED_HEADERS.has(lower)) continue;
+      const prevKey = lowerToOriginal[lower];
+      if (prevKey && prevKey !== name) {
+        delete headers[prevKey];
       }
+      headers[name] = value;
+      lowerToOriginal[lower] = name;
     }
   }
 
@@ -421,6 +421,20 @@ function parseToolArguments(args: unknown): Record<string, unknown> {
  * OpenAI equivalent, so an OpenAI upstream can never produce them; we simply
  * omit them rather than emitting a malformed block.
  */
+const OPENAI_TO_ANTHROPIC_STOP_REASON: Record<string, string> = {
+  stop: 'end_turn',
+  length: 'max_tokens',
+  tool_calls: 'tool_use',
+  content_filter: 'stop_sequence',
+};
+
+const ANTHROPIC_TO_OPENAI_STOP_REASON: Record<string, string> = {
+  end_turn: 'stop',
+  max_tokens: 'length',
+  stop_sequence: 'stop',
+  tool_use: 'tool_calls',
+};
+
 export function transformOpenAIToAnthropic(
   openAiResponse: Record<string, any>,
   model: string
@@ -448,15 +462,8 @@ export function transformOpenAIToAnthropic(
     }
   }
 
-  const stopReasonMap: Record<string, string> = {
-    stop: 'end_turn',
-    length: 'max_tokens',
-    tool_calls: 'tool_use',
-    content_filter: 'stop_sequence',
-  };
-
   const openAiFinishReason = openAiResponse.choices?.[0]?.finish_reason;
-  const stopReason = stopReasonMap[openAiFinishReason] || null;
+  const stopReason = OPENAI_TO_ANTHROPIC_STOP_REASON[openAiFinishReason] || null;
 
   return {
     id: openAiResponse.id || `msg_${Date.now().toString(36)}`,
@@ -475,13 +482,7 @@ export function transformOpenAIToAnthropic(
 
 export function mapAnthropicStopReasonToOpenAI(stopReason: string | null | undefined): string | null {
   if (!stopReason) return null;
-  const map: Record<string, string> = {
-    end_turn: 'stop',
-    max_tokens: 'length',
-    stop_sequence: 'stop',
-    tool_use: 'tool_calls',
-  };
-  return map[stopReason] || 'stop';
+  return ANTHROPIC_TO_OPENAI_STOP_REASON[stopReason] || 'stop';
 }
 
 /**

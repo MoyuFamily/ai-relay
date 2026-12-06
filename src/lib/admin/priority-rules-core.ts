@@ -123,19 +123,42 @@ export function normalizePriorityRules(input: unknown): PriorityRule[] {
   }).sort((a, b) => (a.priority || 0) - (b.priority || 0)).map((rule, index) => ({ ...rule, priority: index + 1 }));
 }
 
+const globRegexCache = new Map<string, RegExp>();
+const rawRegexCache = new Map<string, RegExp>();
+const REGEX_CACHE_LIMIT = 256;
+
+function getGlobRegex(normalizedPattern: string): RegExp {
+  let cached = globRegexCache.get(normalizedPattern);
+  if (!cached) {
+    if (globRegexCache.size >= REGEX_CACHE_LIMIT) globRegexCache.clear();
+    const escaped = normalizedPattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    cached = new RegExp(`^${escaped}$`);
+    globRegexCache.set(normalizedPattern, cached);
+  }
+  return cached;
+}
+
+function getRawRegex(pattern: string): RegExp {
+  let cached = rawRegexCache.get(pattern);
+  if (!cached) {
+    if (rawRegexCache.size >= REGEX_CACHE_LIMIT) rawRegexCache.clear();
+    cached = new RegExp(pattern);
+    rawRegexCache.set(pattern, cached);
+  }
+  return cached;
+}
+
 export function matchesPriorityPattern(model: string, pattern: string): boolean {
   const normalizedModel = model.toLowerCase();
   const normalizedPattern = pattern.toLowerCase().trim();
   if (!normalizedPattern) return false;
   if (normalizedPattern === '*') return true;
 
-  const hasGlob = /[*?]/.test(normalizedPattern);
-  if (!hasGlob) {
+  if (!normalizedPattern.includes('*') && !normalizedPattern.includes('?')) {
     return normalizedModel.startsWith(normalizedPattern);
   }
 
-  const escaped = normalizedPattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-  return new RegExp(`^${escaped}$`).test(normalizedModel);
+  return getGlobRegex(normalizedPattern).test(normalizedModel);
 }
 
 function sampleForPattern(pattern: string): string {
@@ -245,7 +268,7 @@ function conditionMatches(condition: PriorityRuleCondition, model: string, conte
     case 'starts_with': return actual.startsWith(expected);
     case 'ends_with': return actual.endsWith(expected);
     case 'contains': return actual.includes(expected);
-    case 'regex': return new RegExp(expected).test(actual);
+    case 'regex': return getRawRegex(expected).test(actual);
   }
 }
 

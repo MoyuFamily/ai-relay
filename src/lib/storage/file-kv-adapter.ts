@@ -40,18 +40,43 @@ function buildGlobRegex(pattern: string): RegExp {
   return new RegExp(regexStr);
 }
 
+let cachedFsPromises: typeof import('node:fs/promises') | null = null;
+let cachedPathMod: typeof import('node:path') | null = null;
+
+async function getFsPromises() {
+  if (!cachedFsPromises) {
+    cachedFsPromises = await import('node:fs/promises');
+  }
+  return cachedFsPromises;
+}
+
+async function getPathMod() {
+  if (!cachedPathMod) {
+    cachedPathMod = await import('node:path');
+  }
+  return cachedPathMod;
+}
+
+const DEFAULT_MTIME_CHECK_INTERVAL_MS = 500;
+
 export class FileKVAdapter {
   readonly _isFileKV = true;
   private store = new Map<string, StoredEntry>();
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
   private lastLoadedMtimeMs = 0;
+  private lastMtimeCheckAt = 0;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private dirty = false;
   private readOnlyWarned = false;
+  private batchDepth = 0;
 
-  constructor(private readonly filePath: string, private readonly debounceMs = 40) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly debounceMs = 250,
+    private readonly mtimeCheckIntervalMs = DEFAULT_MTIME_CHECK_INTERVAL_MS
+  ) {}
 
   get storagePath(): string {
     return this.filePath;
@@ -78,9 +103,15 @@ export class FileKVAdapter {
 
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) {
+      if (this.batchDepth > 0 || this.dirty) return;
+      const now = Date.now();
+      if (this.mtimeCheckIntervalMs > 0 && now - this.lastMtimeCheckAt < this.mtimeCheckIntervalMs) {
+        return;
+      }
+      this.lastMtimeCheckAt = now;
       // Check if another process updated the file on disk
       try {
-        const fs = await import('node:fs/promises');
+        const fs = await getFsPromises();
         const stat = await fs.stat(this.filePath);
         if (stat.mtimeMs > this.lastLoadedMtimeMs && !this.dirty) {
           this.loaded = false;
@@ -99,7 +130,7 @@ export class FileKVAdapter {
 
     this.loadPromise = (async () => {
       try {
-        const fs = await import('node:fs/promises');
+        const fs = await getFsPromises();
         const raw = await fs.readFile(this.filePath, 'utf8');
         const stat = await fs.stat(this.filePath);
         const parsed = JSON.parse(raw) as Partial<PersistedPayload>;
@@ -113,6 +144,7 @@ export class FileKVAdapter {
           }
         }
         this.lastLoadedMtimeMs = stat.mtimeMs;
+        this.lastMtimeCheckAt = Date.now();
       } catch (err: any) {
         if (err?.code !== 'ENOENT') {
           console.warn(`[FileKVAdapter] Failed to read ${this.filePath}, starting fresh:`, err?.message || err);
@@ -172,8 +204,7 @@ export class FileKVAdapter {
 
     this.writeChain = this.writeChain.catch(() => {}).then(async () => {
       try {
-        const fs = await import('node:fs/promises');
-        const path = await import('node:path');
+        const [fs, path] = await Promise.all([getFsPromises(), getPathMod()]);
         const dir = path.dirname(this.filePath);
         await fs.mkdir(dir, { recursive: true, mode: 0o700 });
         const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -181,6 +212,7 @@ export class FileKVAdapter {
         await fs.rename(tmpPath, this.filePath);
         const stat = await fs.stat(this.filePath);
         this.lastLoadedMtimeMs = stat.mtimeMs;
+        this.lastMtimeCheckAt = Date.now();
       } catch (err: any) {
         if (!this.readOnlyWarned) {
           this.readOnlyWarned = true;
@@ -370,12 +402,22 @@ export class FileKVAdapter {
     return 1;
   }
 
+  private getSync(key: string, now: number): any {
+    const entry = this.getValidEntry(key, now);
+    if (!entry) return null;
+    if (entry.type === 'json') {
+      return this.deserializeValue(entry.value);
+    }
+    return entry.value;
+  }
+
   async mget(...keysOrArray: Array<string | string[]>): Promise<any[]> {
     await this.ensureLoaded();
     const keys = Array.isArray(keysOrArray[0])
       ? (keysOrArray[0] as string[])
       : (keysOrArray as string[]);
-    return Promise.all(keys.map((k) => this.get(k)));
+    const now = Date.now();
+    return keys.map((k) => this.getSync(k, now));
   }
 
   async scan(_cursor: number | string, options?: { match?: string; count?: number }): Promise<[number, string[]]> {
@@ -406,11 +448,17 @@ export class FileKVAdapter {
         get(_target, prop) {
           if (prop === 'exec') {
             return async () => {
-              const out: any[] = [];
-              for (const cmd of commands) {
-                out.push(await cmd());
+              await self.ensureLoaded();
+              self.batchDepth++;
+              try {
+                const out: any[] = [];
+                for (const cmd of commands) {
+                  out.push(await cmd());
+                }
+                return out;
+              } finally {
+                self.batchDepth = Math.max(0, self.batchDepth - 1);
               }
-              return out;
             };
           }
           const method = (self as any)[prop];
@@ -428,8 +476,19 @@ export class FileKVAdapter {
   }
 }
 
-const instances = new Map<string, FileKVAdapter>();
-let shutdownHookInstalled = false;
+// Share FileKVAdapter instances across Next.js route bundles via globalThis
+// so separate route bundles do not maintain duplicate maps or trigger cross-route reloads.
+interface SharedFileKVState {
+  instances: Map<string, FileKVAdapter>;
+  shutdownHookInstalled: boolean;
+}
+
+const sharedFileKVState: SharedFileKVState = ((globalThis as any).__aiRelayFileKVState ??= {
+  instances: new Map<string, FileKVAdapter>(),
+  shutdownHookInstalled: false,
+});
+
+const instances = sharedFileKVState.instances;
 
 export function resolveSelfHostedKvFilePath(): string {
   const explicitPath = process.env.RELAY_STORAGE_PATH?.trim();
@@ -446,8 +505,8 @@ export function getFileKVAdapter(customPath?: string): FileKVAdapter {
     instances.set(targetPath, instance);
   }
 
-  if (!shutdownHookInstalled && typeof process !== 'undefined' && typeof process.on === 'function') {
-    shutdownHookInstalled = true;
+  if (!sharedFileKVState.shutdownHookInstalled && typeof process !== 'undefined' && typeof process.on === 'function') {
+    sharedFileKVState.shutdownHookInstalled = true;
     const flushAll = () => {
       for (const adapter of instances.values()) {
         void adapter.flush();

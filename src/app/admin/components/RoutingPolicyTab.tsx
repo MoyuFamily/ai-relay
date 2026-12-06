@@ -44,13 +44,14 @@ export default function RoutingPolicyTab(props: RoutingPolicyTabProps) {
   } = props;
 
   const [mode, setMode] = useState<'traditional' | 'smart'>('traditional');
+  const [initialRoutingData, setInitialRoutingData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [modeMessage, setModeMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
   // Fallback chain editor (traditional mode only)
   const fallbackPolicy = useFallbackPolicy(apiKey, t, true, data?.providers || []);
 
-  // Fetch current routing config to initialize mode (enabled → smart, !enabled → traditional)
+  // Fetch current routing config once and pass through to RoutingTab to eliminate duplicate GET
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -62,7 +63,9 @@ export default function RoutingPolicyTab(props: RoutingPolicyTabProps) {
         if (!res.ok) throw new Error('Failed to fetch routing config');
         const cfg = await res.json();
         if (mounted) {
-          setMode(cfg.enabled ? 'smart' : 'traditional');
+          setInitialRoutingData(cfg);
+          const enabled = cfg.config ? cfg.config.enabled : cfg.enabled;
+          setMode(enabled ? 'smart' : 'traditional');
         }
       } catch (e) {
         console.error('Failed to load routing mode:', e);
@@ -89,6 +92,8 @@ export default function RoutingPolicyTab(props: RoutingPolicyTabProps) {
         const errData = await res.json();
         throw new Error(errData.error?.message || 'Failed to update routing mode');
       }
+      // Clear cached initial snapshot so RoutingTab fetches fresh state after mode switches
+      setInitialRoutingData(null);
       setMode(newMode);
       setModeMessage({ text: t.routingModeSwitchSuccess || 'Routing mode updated', type: 'success' });
     } catch (e) {
@@ -260,7 +265,7 @@ export default function RoutingPolicyTab(props: RoutingPolicyTabProps) {
             </div>
           </div>
 
-          <RoutingTab apiKey={apiKey} lang={lang} />
+          <RoutingTab apiKey={apiKey} lang={lang} initialData={initialRoutingData} />
         </>
       )}
     </div>

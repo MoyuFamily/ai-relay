@@ -9,7 +9,7 @@ import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSi
 import { transformOpenAIToAnthropic } from '@/lib/relay/transform';
 import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
 import { RelayError } from '@/lib/errors';
-import { createUsageEvent, getBatchRecorder } from '@/lib/usage';
+import { createUsageEvent, getBatchRecorder, type UsageStorage } from '@/lib/usage';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
@@ -44,34 +44,50 @@ function estimateTokensFromChars(charCount: number): number {
   return Math.max(1, Math.ceil(charCount / CHARS_PER_TOKEN));
 }
 
-function contentToText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((part) => {
-      if (!part || typeof part !== 'object') return '';
-      const obj = part as Record<string, unknown>;
-      if (typeof obj.text === 'string') return obj.text;
-      return '';
-    })
-    .join('');
+const OPENAI_TO_ANTHROPIC_STOP_REASON: Record<string, string> = {
+  stop: 'end_turn',
+  length: 'max_tokens',
+  tool_calls: 'tool_use',
+  content_filter: 'stop_sequence',
+};
+
+function countContentChars(content: unknown): number {
+  if (typeof content === 'string') return content.length;
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (let i = 0; i < content.length; i++) {
+    const part = content[i];
+    if (part && typeof part === 'object') {
+      const text = (part as Record<string, unknown>).text;
+      if (typeof text === 'string') total += text.length;
+    }
+  }
+  return total;
 }
 
 function estimatePromptTokens(body: AnthropicMessagesRequest): number {
-  const messageText = body.messages.map((message) => contentToText(message.content)).join('\n');
-  const systemText = contentToText(body.system);
-  return estimateTokens(`${systemText}\n${messageText}`);
+  let totalChars = countContentChars(body.system);
+  const msgs = body.messages;
+  if (Array.isArray(msgs)) {
+    for (let i = 0; i < msgs.length; i++) {
+      totalChars += countContentChars(msgs[i]?.content);
+    }
+    if (msgs.length > 0) totalChars += msgs.length;
+  }
+  return estimateTokensFromChars(totalChars);
 }
 
-function extractOutputText(data: Record<string, unknown>): string {
-  if (!Array.isArray(data.content)) return '';
-  return data.content
-    .map((part) => {
-      if (!part || typeof part !== 'object') return '';
-      const obj = part as Record<string, unknown>;
-      return typeof obj.text === 'string' ? obj.text : '';
-    })
-    .join('');
+function countOutputChars(data: Record<string, unknown>): number {
+  if (!Array.isArray(data.content)) return 0;
+  let total = 0;
+  for (let i = 0; i < data.content.length; i++) {
+    const part = data.content[i];
+    if (part && typeof part === 'object') {
+      const text = (part as Record<string, unknown>).text;
+      if (typeof text === 'string') total += text.length;
+    }
+  }
+  return total;
 }
 
 function wrapAnthropicStreamWithUsageTracking(
@@ -80,10 +96,11 @@ function wrapAnthropicStreamWithUsageTracking(
   providerName: string,
   model: string,
   startTime: number,
-  requestPromptTokens: number,
+  getRequestPromptTokens: () => number,
   traceId: string,
   abortUpstream?: () => void,
-  afterStream?: AfterStreamHook
+  afterStream?: AfterStreamHook,
+  usageStorage?: UsageStorage
 ): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
@@ -107,7 +124,7 @@ function wrapAnthropicStreamWithUsageTracking(
       latencyMs,
       isStream: true,
     });
-    await batchRecorder.record(event);
+    await batchRecorder.record(event, usageStorage);
     await recordRequestLog({
       traceId,
       timestamp: new Date().toISOString(),
@@ -142,19 +159,18 @@ function wrapAnthropicStreamWithUsageTracking(
         const finalize = async () => {
           try {
             if (lastUsage) {
-              await recordUsage(lastUsage.input_tokens ?? requestPromptTokens, lastUsage.output_tokens ?? 0);
+              await recordUsage(lastUsage.input_tokens ?? getRequestPromptTokens(), lastUsage.output_tokens ?? 0);
             } else if (accumulatedContentChars > 0) {
-              await recordUsage(requestPromptTokens, estimateTokensFromChars(accumulatedContentChars));
+              await recordUsage(getRequestPromptTokens(), estimateTokensFromChars(accumulatedContentChars));
             }
           } catch (error) {
             console.error('[Usage] anthropic stream recordUsage failed:', error);
           }
         };
-        if (onVercel && afterStream) {
+        if (afterStream) {
           afterStream.schedule(finalize);
         } else {
-          await finalize();
-          afterStream?.complete();
+          runAfterResponse(finalize);
         }
         controller.close();
         return;
@@ -214,10 +230,11 @@ function wrapOpenAIStreamToAnthropic(
   providerName: string,
   model: string,
   startTime: number,
-  requestPromptTokens: number,
+  getRequestPromptTokens: () => number,
   traceId: string,
   abortUpstream?: () => void,
-  afterStream?: AfterStreamHook
+  afterStream?: AfterStreamHook,
+  usageStorage?: UsageStorage
 ): ReadableStream<Uint8Array> {
   const reader = openAiStream.getReader();
   const decoder = new TextDecoder();
@@ -225,12 +242,12 @@ function wrapOpenAIStreamToAnthropic(
   let buffer = '';
   let messageId = `msg_${Date.now().toString(36)}`;
   let hasSentStart = false;
-  let accumulatedCompletionTokens = 0;
+  let accumulatedCompletionChars = 0;
   let recorded = false;
   let lastFinishReason: string | null = null;
-  const promptTokens = requestPromptTokens;
   let inputTokensFromUsage: number | null = null;
   let outputTokensFromUsage: number | null = null;
+  const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 
   // Anthropic content blocks are addressed by a monotonic index. A text block
   // (if any) occupies the lowest indices; each OpenAI tool_call becomes its own
@@ -257,7 +274,7 @@ function wrapOpenAIStreamToAnthropic(
       latencyMs,
       isStream: true,
     });
-    await batchRecorder.record(event);
+    await batchRecorder.record(event, usageStorage);
     await recordRequestLog({
       traceId,
       timestamp: new Date().toISOString(),
@@ -278,41 +295,37 @@ function wrapOpenAIStreamToAnthropic(
     return encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   }
 
+  function ensureStarted(controller: ReadableStreamDefaultController<Uint8Array>) {
+    if (hasSentStart) return;
+    hasSentStart = true;
+    controller.enqueue(formatSseEvent({
+      type: 'message_start',
+      message: {
+        id: messageId,
+        type: 'message',
+        role: 'assistant',
+        model,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: {
+          input_tokens: inputTokensFromUsage ?? getRequestPromptTokens(),
+          output_tokens: 0,
+        },
+      },
+    }));
+    controller.enqueue(formatSseEvent({ type: 'ping' }));
+  }
+
+  function closeTextBlock(controller: ReadableStreamDefaultController<Uint8Array>) {
+    if (textBlockOpen && textBlockIndex !== null) {
+      controller.enqueue(formatSseEvent({ type: 'content_block_stop', index: textBlockIndex }));
+      textBlockOpen = false;
+    }
+  }
+
   return new ReadableStream({
-    async start(controller) {
-      // Emit message_start (once) followed by a ping, matching the Anthropic
-      // streaming contract. Safe to call repeatedly — it self-guards.
-      function ensureStarted() {
-        if (hasSentStart) return;
-        hasSentStart = true;
-        controller.enqueue(formatSseEvent({
-          type: 'message_start',
-          message: {
-            id: messageId,
-            type: 'message',
-            role: 'assistant',
-            model,
-            content: [],
-            stop_reason: null,
-            stop_sequence: null,
-            usage: {
-              input_tokens: inputTokensFromUsage ?? promptTokens,
-              output_tokens: 0,
-            },
-          },
-        }));
-        controller.enqueue(formatSseEvent({ type: 'ping' }));
-      }
-
-      // Close any open text block before starting a tool block (Anthropic
-      // requires blocks to be opened/closed in strict index order).
-      function closeTextBlock() {
-        if (textBlockOpen && textBlockIndex !== null) {
-          controller.enqueue(formatSseEvent({ type: 'content_block_stop', index: textBlockIndex }));
-          textBlockOpen = false;
-        }
-      }
-
+    async pull(controller) {
       try {
         while (true) {
           const { done, value } = await reader.read();
@@ -320,12 +333,11 @@ function wrapOpenAIStreamToAnthropic(
             // Empty upstream stream: ensure we at least emit message_start/stop so
             // the client gets a parseable (albeit empty) response instead of hanging.
             if (!hasSentStart) {
-              ensureStarted();
+              ensureStarted(controller);
             }
 
             if (hasSentStart) {
-              // Close whatever block is still open (text or the last tool_use).
-              closeTextBlock();
+              closeTextBlock(controller);
               for (const tb of toolBlocks.values()) {
                 if (tb.open) {
                   controller.enqueue(formatSseEvent({ type: 'content_block_stop', index: tb.blockIndex }));
@@ -333,16 +345,13 @@ function wrapOpenAIStreamToAnthropic(
                 }
               }
 
-              const stopReasonMap: Record<string, string> = {
-                stop: 'end_turn',
-                length: 'max_tokens',
-                tool_calls: 'tool_use',
-                content_filter: 'stop_sequence',
-              };
-              const stopReason = lastFinishReason ? (stopReasonMap[lastFinishReason] || 'end_turn') : 'end_turn';
+              const stopReason = lastFinishReason
+                ? (OPENAI_TO_ANTHROPIC_STOP_REASON[lastFinishReason] || 'end_turn')
+                : 'end_turn';
 
-              const finalPromptTokens = inputTokensFromUsage ?? promptTokens;
-              const finalCompletionTokens = outputTokensFromUsage ?? accumulatedCompletionTokens;
+              const finalPromptTokens = inputTokensFromUsage ?? getRequestPromptTokens();
+              const finalCompletionTokens =
+                outputTokensFromUsage ?? (accumulatedCompletionChars > 0 ? estimateTokensFromChars(accumulatedCompletionChars) : 0);
 
               controller.enqueue(formatSseEvent({
                 type: 'message_delta',
@@ -359,7 +368,6 @@ function wrapOpenAIStreamToAnthropic(
                 type: 'message_stop',
               }));
 
-              const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
               const finalize = async () => {
                 try {
                   await recordUsage(finalPromptTokens, finalCompletionTokens);
@@ -370,19 +378,20 @@ function wrapOpenAIStreamToAnthropic(
                   console.error('[Usage] translate stream recordUsage failed:', error);
                 }
               };
-              if (onVercel && afterStream) {
+              if (afterStream) {
                 afterStream.schedule(finalize);
               } else {
-                await finalize();
-                afterStream?.complete();
+                runAfterResponse(finalize);
               }
+              controller.close();
             } else {
               afterStream?.complete();
+              controller.close();
             }
-            controller.close();
-            break;
+            return;
           }
 
+          let emitted = false;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
@@ -418,7 +427,7 @@ function wrapOpenAIStreamToAnthropic(
 
               // --- Text delta ---
               if (content) {
-                ensureStarted();
+                ensureStarted(controller);
                 if (textBlockIndex === null) {
                   textBlockIndex = nextBlockIndex++;
                 }
@@ -430,28 +439,24 @@ function wrapOpenAIStreamToAnthropic(
                     content_block: { type: 'text', text: '' },
                   }));
                 }
-                accumulatedCompletionTokens += estimateTokens(content);
+                accumulatedCompletionChars += content.length;
                 controller.enqueue(formatSseEvent({
                   type: 'content_block_delta',
                   index: textBlockIndex,
                   delta: { type: 'text_delta', text: content },
                 }));
+                emitted = true;
               }
 
               // --- Tool call deltas ---
-              // OpenAI streams tool_calls as an array; each entry carries an
-              // `index`, with the id/name on the first delta and `arguments`
-              // accumulated across subsequent deltas.
               if (Array.isArray(delta.tool_calls)) {
-                ensureStarted();
+                ensureStarted(controller);
                 for (const tc of delta.tool_calls) {
                   const oaIndex = typeof tc.index === 'number' ? tc.index : 0;
                   let block = toolBlocks.get(oaIndex);
 
-                  // First time we see this tool_call index → open a tool_use block.
                   if (!block) {
-                    // A tool_use block must come after the text block; close it first.
-                    closeTextBlock();
+                    closeTextBlock(controller);
                     const blockIndex = nextBlockIndex++;
                     block = { blockIndex, open: true };
                     toolBlocks.set(oaIndex, block);
@@ -465,16 +470,18 @@ function wrapOpenAIStreamToAnthropic(
                         input: {},
                       },
                     }));
+                    emitted = true;
                   }
 
                   const argChunk: string = tc.function?.arguments || '';
                   if (argChunk) {
-                    accumulatedCompletionTokens += estimateTokens(argChunk);
+                    accumulatedCompletionChars += argChunk.length;
                     controller.enqueue(formatSseEvent({
                       type: 'content_block_delta',
                       index: block.blockIndex,
                       delta: { type: 'input_json_delta', partial_json: argChunk },
                     }));
+                    emitted = true;
                   }
                 }
               }
@@ -482,6 +489,9 @@ function wrapOpenAIStreamToAnthropic(
               // Ignore non-JSON SSE payloads.
             }
           }
+
+          // Yield back to downstream pull() for backpressure once at least one chunk is enqueued.
+          if (emitted) return;
         }
       } catch (err) {
         afterStream?.complete();
@@ -522,18 +532,23 @@ export async function POST(request: NextRequest) {
     return jsonError(400, headerSizeCheck.error || 'Request body too large.');
   }
 
-  const usageStorage = await createUsageStorage();
-  batchRecorder.setStorage(usageStorage as any);
-
-  // Keep the original request text across ALL platforms so the relay can forward
-  // it byte-for-byte to the upstream when the body is unchanged, skipping a
-  // costly JSON.stringify of large (Claude Code) contexts (saves CF 10ms CPU
-  // and Vercel Fluid Compute Active CPU / memory).
   const onCloudflare = isCloudflareSync();
+  const [usageStorage, rawBodyResult] = await Promise.all([
+    createUsageStorage(),
+    request.text().then(
+      (text) => ({ ok: true as const, text }),
+      () => ({ ok: false as const, text: '' })
+    ),
+  ]);
+  if (!onCloudflare) {
+    batchRecorder.setStorage(usageStorage as any);
+  }
+
   let body: AnthropicMessagesRequest;
   let rawBody: string | undefined;
   try {
-    rawBody = await request.text();
+    if (!rawBodyResult.ok) throw new Error('Failed to read body');
+    rawBody = rawBodyResult.text;
     body = JSON.parse(rawBody);
   } catch {
     return jsonError(400, 'Invalid JSON in request body.');
@@ -571,7 +586,13 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const estimatedPromptTokens = estimatePromptTokens(body);
+  let cachedPromptTokens: number | null = null;
+  const getEstimatedPromptTokens = (): number => {
+    if (cachedPromptTokens === null) {
+      cachedPromptTokens = estimatePromptTokens(body);
+    }
+    return cachedPromptTokens;
+  };
 
   try {
     const startTime = Date.now();
@@ -605,6 +626,7 @@ export async function POST(request: NextRequest) {
           (totalBytes) => {
             // Schedule usage recording in the background so slow D1/log writes
             // don't delay the client's stream close. See runAfterResponse.
+            const promptTokens = getEstimatedPromptTokens();
             const completionTokens = estimateCompletionTokensFromStreamBytes(totalBytes);
             const recordLatencyMs = Date.now() - startTime;
             const event = createUsageEvent({
@@ -612,13 +634,13 @@ export async function POST(request: NextRequest) {
               model: body.model,
               apiKeyHash: apiKey.hash,
               statusCode: 200,
-              promptTokens: estimatedPromptTokens,
+              promptTokens,
               completionTokens,
               latencyMs: recordLatencyMs,
               isStream: true,
             });
             runAfterResponse(async () => {
-              await batchRecorder.record(event);
+              await batchRecorder.record(event, usageStorage);
               await recordRequestLog({
                 traceId,
                 timestamp: new Date().toISOString(),
@@ -628,9 +650,9 @@ export async function POST(request: NextRequest) {
                 status: 'success',
                 httpStatus: 200,
                 latencyMs: recordLatencyMs,
-                promptTokens: estimatedPromptTokens,
+                promptTokens,
                 completionTokens,
-                totalTokens: estimatedPromptTokens + completionTokens,
+                totalTokens: promptTokens + completionTokens,
                 isStream: true,
               });
             });
@@ -658,10 +680,11 @@ export async function POST(request: NextRequest) {
             provider.name,
             body.model,
             startTime,
-            estimatedPromptTokens,
+            getEstimatedPromptTokens,
             traceId,
             abortUpstream,
-            afterStream
+            afterStream,
+            usageStorage
           )
         : wrapOpenAIStreamToAnthropic(
             response.body,
@@ -669,10 +692,11 @@ export async function POST(request: NextRequest) {
             provider.name,
             body.model,
             startTime,
-            estimatedPromptTokens,
+            getEstimatedPromptTokens,
             traceId,
             abortUpstream,
-            afterStream
+            afterStream,
+            usageStorage
           );
       return new Response(wrappedBody, {
         status: response.status,
@@ -696,15 +720,15 @@ export async function POST(request: NextRequest) {
 
         if (isAnthropic) {
           const data = JSON.parse(responseBody);
-          promptTokens = data.usage?.input_tokens ?? estimatedPromptTokens;
-          completionTokens = data.usage?.output_tokens ?? estimateTokens(extractOutputText(data));
+          promptTokens = data.usage?.input_tokens ?? getEstimatedPromptTokens();
+          completionTokens = data.usage?.output_tokens ?? estimateTokensFromChars(countOutputChars(data));
         } else {
           // Translate OpenAI response to Anthropic format
           const openAiData = JSON.parse(responseBody);
           const translatedData = transformOpenAIToAnthropic(openAiData, body.model);
           responseBody = JSON.stringify(translatedData);
-          promptTokens = openAiData.usage?.prompt_tokens ?? estimatedPromptTokens;
-          completionTokens = openAiData.usage?.completion_tokens ?? estimateTokens(extractOutputText(translatedData as any));
+          promptTokens = openAiData.usage?.prompt_tokens ?? getEstimatedPromptTokens();
+          completionTokens = openAiData.usage?.completion_tokens ?? estimateTokensFromChars(countOutputChars(translatedData as any));
         }
 
         const event = createUsageEvent({
@@ -717,23 +741,26 @@ export async function POST(request: NextRequest) {
           latencyMs,
           isStream: false,
         });
-        await batchRecorder.record(event);
-        if (process.env.VERCEL || process.env.VERCEL_ENV) {
-          runAfterResponse(() => batchRecorder.flushForServerlessAfter());
-        }
-        await recordRequestLog({
-          traceId,
-          timestamp: new Date().toISOString(),
-          apiKeyHash: apiKey.hash,
-          model: body.model,
-          provider: provider.name,
-          status: 'success',
-          httpStatus: response.status,
-          latencyMs,
-          promptTokens,
-          completionTokens,
-          totalTokens: promptTokens + completionTokens,
-          isStream: false,
+        const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+        runAfterResponse(async () => {
+          await batchRecorder.record(event, usageStorage);
+          if (onVercel) {
+            await batchRecorder.flushForServerlessAfter();
+          }
+          await recordRequestLog({
+            traceId,
+            timestamp: new Date().toISOString(),
+            apiKeyHash: apiKey.hash,
+            model: body.model,
+            provider: provider.name,
+            status: 'success',
+            httpStatus: response.status,
+            latencyMs,
+            promptTokens,
+            completionTokens,
+            totalTokens: promptTokens + completionTokens,
+            isStream: false,
+          });
         });
       } catch (error) {
         console.error('[Usage] response translation / usage tracking failed:', error);

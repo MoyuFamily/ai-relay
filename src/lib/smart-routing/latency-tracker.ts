@@ -10,9 +10,16 @@ import { getKV } from './kv-client';
 import { getCFEnv, getCFEnvSync, isCloudflareSync, runAfterResponse } from '../cf-env';
 import { ensureD1Schema } from '../db/d1-schema';
 
+interface ComputedMetrics {
+  stats: LatencyStats;
+  successRate: number;
+}
+
 interface SharedLatencyState {
   latencyCache: Map<string, LatencyRecord[]>;
   cacheTimestamps: Map<string, number>;
+  metricsCache: Map<string, ComputedMetrics>;
+  inflightLoads: Map<string, Promise<LatencyRecord[]>>;
   lastWriteAt: Map<string, number>;
   dirtyCount: Map<string, number>;
 }
@@ -20,9 +27,13 @@ interface SharedLatencyState {
 const sharedLatencyState: SharedLatencyState = ((globalThis as any).__aiRelayLatencyTrackerState ??= {
   latencyCache: new Map<string, LatencyRecord[]>(),
   cacheTimestamps: new Map<string, number>(),
+  metricsCache: new Map<string, ComputedMetrics>(),
+  inflightLoads: new Map<string, Promise<LatencyRecord[]>>(),
   lastWriteAt: new Map<string, number>(),
   dirtyCount: new Map<string, number>(),
 });
+sharedLatencyState.metricsCache ??= new Map<string, ComputedMetrics>();
+sharedLatencyState.inflightLoads ??= new Map<string, Promise<LatencyRecord[]>>();
 
 /** In-memory latency cache: provider → records[] (shared across route bundles) */
 const latencyCache = sharedLatencyState.latencyCache;
@@ -64,42 +75,138 @@ function getCachedRecords(provider: string): LatencyRecord[] | null {
   return null;
 }
 
+const metricsCache = sharedLatencyState.metricsCache;
+const inflightLoads = sharedLatencyState.inflightLoads;
+
+function computeMetrics(provider: string, records: LatencyRecord[]): ComputedMetrics {
+  if (records.length === 0) {
+    return {
+      stats: {
+        provider,
+        avgLatencyMs: Infinity,
+        p50LatencyMs: Infinity,
+        p95LatencyMs: Infinity,
+        sampleCount: 0,
+        lastUpdated: 0,
+      },
+      successRate: 1,
+    };
+  }
+
+  const latencies: number[] = [];
+  let sum = 0;
+  let recentSuccess = 0;
+  const recentStart = Math.max(0, records.length - 20);
+  const recentCount = records.length - recentStart;
+
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    if (r.success) {
+      latencies.push(r.latencyMs);
+      sum += r.latencyMs;
+      if (i >= recentStart) recentSuccess++;
+    }
+  }
+
+  const successRate = recentCount > 0 ? recentSuccess / recentCount : 1;
+  const lastUpdated = records[records.length - 1].timestamp;
+
+  if (latencies.length === 0) {
+    return {
+      stats: {
+        provider,
+        avgLatencyMs: Infinity,
+        p50LatencyMs: Infinity,
+        p95LatencyMs: Infinity,
+        sampleCount: 0,
+        lastUpdated,
+      },
+      successRate,
+    };
+  }
+
+  latencies.sort((a, b) => a - b);
+  return {
+    stats: {
+      provider,
+      avgLatencyMs: Math.round(sum / latencies.length),
+      p50LatencyMs: latencies[Math.floor(latencies.length * 0.5)],
+      p95LatencyMs: latencies[Math.floor(latencies.length * 0.95)],
+      sampleCount: latencies.length,
+      lastUpdated,
+    },
+    successRate,
+  };
+}
+
+function setCachedRecords(provider: string, records: LatencyRecord[]): void {
+  latencyCache.set(provider, records);
+  cacheTimestamps.set(provider, Date.now());
+  metricsCache.delete(provider);
+}
+
 /**
  * Load latency records from D1 (on Cloudflare when bound) or KV.
+ * Caches empty arrays with TTL and deduplicates concurrent loads (singleflight)
+ * to prevent N+1 cache-miss storms for providers without history.
  */
 async function loadFromKV(provider: string): Promise<LatencyRecord[]> {
-  try {
-    if (isCloudflareSync()) {
-      const cfEnv = getCFEnvSync() || (await getCFEnv());
-      if (cfEnv?.DB) {
-        await ensureD1Schema(cfEnv.DB);
-        const row = await cfEnv.DB
-          .prepare('SELECT value FROM config_flags WHERE key = ?')
-          .bind(`${KV_PREFIX}${provider}`)
-          .first<{ value?: string }>();
-        if (row?.value) {
-          const parsed = JSON.parse(row.value);
-          if (Array.isArray(parsed)) {
-            latencyCache.set(provider, parsed as LatencyRecord[]);
-            cacheTimestamps.set(provider, Date.now());
-            return parsed as LatencyRecord[];
+  // Never share inflight I/O promises across concurrent CF Worker requests (IoContext isolation)
+  const onCloudflare = isCloudflareSync();
+  const allowSingleflight = !onCloudflare;
+  if (allowSingleflight) {
+    const existing = inflightLoads.get(provider);
+    if (existing) return existing;
+  }
+
+  const loadPromise = (async (): Promise<LatencyRecord[]> => {
+    try {
+      if (onCloudflare) {
+        const cfEnv = getCFEnvSync() || (await getCFEnv());
+        if (cfEnv?.DB) {
+          await ensureD1Schema(cfEnv.DB);
+          const row = await cfEnv.DB
+            .prepare('SELECT value FROM config_flags WHERE key = ?')
+            .bind(`${KV_PREFIX}${provider}`)
+            .first<{ value?: string }>();
+          if (row?.value) {
+            const parsed = JSON.parse(row.value);
+            if (Array.isArray(parsed)) {
+              setCachedRecords(provider, parsed as LatencyRecord[]);
+              return parsed as LatencyRecord[];
+            }
           }
+          setCachedRecords(provider, []);
+          return [];
         }
+      }
+
+      const kv = await getKV();
+      if (!kv) {
+        setCachedRecords(provider, []);
         return [];
       }
+      const data = await kv.get(`${KV_PREFIX}${provider}`);
+      if (Array.isArray(data)) {
+        setCachedRecords(provider, data as LatencyRecord[]);
+        return data as LatencyRecord[];
+      }
+      setCachedRecords(provider, []);
+      return [];
+    } catch {
+      return [];
     }
+  })();
 
-    const kv = await getKV();
-    if (!kv) return [];
-    const data = await kv.get(`${KV_PREFIX}${provider}`);
-    if (Array.isArray(data)) {
-      latencyCache.set(provider, data as LatencyRecord[]);
-      cacheTimestamps.set(provider, Date.now());
-      return data as LatencyRecord[];
+  if (allowSingleflight) {
+    inflightLoads.set(provider, loadPromise);
+  }
+  try {
+    return await loadPromise;
+  } finally {
+    if (allowSingleflight && inflightLoads.get(provider) === loadPromise) {
+      inflightLoads.delete(provider);
     }
-    return [];
-  } catch {
-    return [];
   }
 }
 
@@ -190,11 +297,26 @@ export function recordLatency(
     records = records.slice(records.length - MAX_SAMPLES);
   }
 
-  latencyCache.set(provider, records);
-  cacheTimestamps.set(provider, Date.now());
+  setCachedRecords(provider, records);
 
   // Async persist to KV
   saveToKV(provider, records);
+}
+
+/**
+ * Get both latency stats and success rate for a provider in a single cached pass.
+ */
+export async function getProviderMetrics(provider: string): Promise<ComputedMetrics> {
+  let records = getCachedRecords(provider);
+  if (!records) {
+    records = await loadFromKV(provider);
+  }
+  const cachedMetrics = metricsCache.get(provider);
+  if (cachedMetrics) return cachedMetrics;
+
+  const computed = computeMetrics(provider, records);
+  metricsCache.set(provider, computed);
+  return computed;
 }
 
 /**
@@ -202,48 +324,8 @@ export function recordLatency(
  * Uses cache first, falls back to KV, returns empty stats if nothing found.
  */
 export async function getLatencyStats(provider: string): Promise<LatencyStats> {
-  let records = getCachedRecords(provider);
-  if (!records) {
-    records = await loadFromKV(provider);
-  }
-
-  if (records.length === 0) {
-    return {
-      provider,
-      avgLatencyMs: Infinity,
-      p50LatencyMs: Infinity,
-      p95LatencyMs: Infinity,
-      sampleCount: 0,
-      lastUpdated: 0,
-    };
-  }
-
-  // Only consider successful requests for latency stats
-  const successRecords = records.filter((r) => r.success);
-  if (successRecords.length === 0) {
-    return {
-      provider,
-      avgLatencyMs: Infinity,
-      p50LatencyMs: Infinity,
-      p95LatencyMs: Infinity,
-      sampleCount: 0,
-      lastUpdated: records[records.length - 1].timestamp,
-    };
-  }
-
-  const latencies = successRecords.map((r) => r.latencyMs).sort((a, b) => a - b);
-  const avg = latencies.reduce((sum, l) => sum + l, 0) / latencies.length;
-  const p50 = latencies[Math.floor(latencies.length * 0.5)];
-  const p95 = latencies[Math.floor(latencies.length * 0.95)];
-
-  return {
-    provider,
-    avgLatencyMs: Math.round(avg),
-    p50LatencyMs: p50,
-    p95LatencyMs: p95,
-    sampleCount: successRecords.length,
-    lastUpdated: records[records.length - 1].timestamp,
-  };
+  const { stats } = await getProviderMetrics(provider);
+  return stats;
 }
 
 /**
@@ -256,14 +338,26 @@ export async function getAllLatencyStats(): Promise<Record<string, LatencyStats>
       if (cfEnv?.DB) {
         await ensureD1Schema(cfEnv.DB);
         const rows = await cfEnv.DB
-          .prepare('SELECT key FROM config_flags WHERE key LIKE ?')
+          .prepare('SELECT key, value FROM config_flags WHERE key LIKE ?')
           .bind(`${KV_PREFIX}%`)
           .all();
         const stats: Record<string, LatencyStats> = {};
-        for (const row of (rows.results || []) as Array<{ key?: string }>) {
+        for (const row of (rows.results || []) as Array<{ key?: string; value?: string }>) {
           if (typeof row.key === 'string' && row.key.startsWith(KV_PREFIX)) {
             const provider = row.key.slice(KV_PREFIX.length);
-            stats[provider] = await getLatencyStats(provider);
+            let records: LatencyRecord[] = [];
+            if (typeof row.value === 'string') {
+              try {
+                const parsed = JSON.parse(row.value);
+                if (Array.isArray(parsed)) records = parsed as LatencyRecord[];
+              } catch {
+                records = [];
+              }
+            }
+            setCachedRecords(provider, records);
+            const computed = computeMetrics(provider, records);
+            metricsCache.set(provider, computed);
+            stats[provider] = computed.stats;
           }
         }
         return stats;
@@ -281,11 +375,29 @@ export async function getAllLatencyStats(): Promise<Record<string, LatencyStats>
       cursor = result[0];
     } while (cursor !== 0 && cursor !== '0');
 
+    if (keys.length === 0) return {};
+
     const stats: Record<string, LatencyStats> = {};
-    for (const key of keys) {
-      const provider = key.replace(KV_PREFIX, '');
-      stats[provider] = await getLatencyStats(provider);
+    if (typeof (kv as any).mget === 'function') {
+      const values = (await (kv as any).mget(keys)) as unknown[];
+      for (let i = 0; i < keys.length; i++) {
+        const provider = keys[i].slice(KV_PREFIX.length);
+        const data = values?.[i];
+        const records = Array.isArray(data) ? (data as LatencyRecord[]) : [];
+        setCachedRecords(provider, records);
+        const computed = computeMetrics(provider, records);
+        metricsCache.set(provider, computed);
+        stats[provider] = computed.stats;
+      }
+      return stats;
     }
+
+    await Promise.all(
+      keys.map(async (key) => {
+        const provider = key.slice(KV_PREFIX.length);
+        stats[provider] = await getLatencyStats(provider);
+      })
+    );
 
     return stats;
   } catch {
@@ -297,14 +409,6 @@ export async function getAllLatencyStats(): Promise<Record<string, LatencyStats>
  * Get success rate for a provider from recent samples.
  */
 export async function getSuccessRate(provider: string): Promise<number> {
-  let records = getCachedRecords(provider);
-  if (!records) {
-    records = await loadFromKV(provider);
-  }
-
-  if (records.length === 0) return 1; // Assume healthy if no data
-
-  const recentRecords = records.slice(-20); // Last 20 samples
-  const successCount = recentRecords.filter((r) => r.success).length;
-  return successCount / recentRecords.length;
+  const { successRate } = await getProviderMetrics(provider);
+  return successRate;
 }

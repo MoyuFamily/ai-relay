@@ -13,7 +13,7 @@ import { clearProvidersCache, getAllProviders } from '../../src/lib/providers';
 import { relayRequest } from '../../src/lib/relay/relay';
 import { collectPassthroughHeaders } from '../../src/lib/relay/passthrough';
 import { transformAnthropicMessageToOpenAIChat, transformOpenAIToAnthropic } from '../../src/lib/relay/transform';
-import { getKeyPoolStats, initAllKeyPools, validateAuth, validateRequestSize } from '../../src/lib/relay';
+import { getKeyPool, getKeyPoolStats, initAllKeyPools, validateAuth, validateContentLengthHeader, validateRequestSize } from '../../src/lib/relay';
 import { RelayError } from '../../src/lib/errors';
 import { resolveConfigSource } from '../lib/config-resolver';
 import pkg from '../../package.json';
@@ -166,6 +166,7 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
             Authorization: `Bearer ${profile.deviceToken}`,
           },
           body: JSON.stringify({ events: batch }),
+          signal: AbortSignal.timeout(15_000),
         });
         if (!res.ok && batch.length > 0) {
           pendingUsageEvents.unshift(...batch);
@@ -187,7 +188,7 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
   const recordLocalUsage = (event: Record<string, unknown>) => {
     if (!isCloudConnected) return;
     if (pendingUsageEvents.length >= 2000) {
-      pendingUsageEvents.shift();
+      pendingUsageEvents.splice(0, 200);
     }
     pendingUsageEvents.push(event);
   };
@@ -259,13 +260,13 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
       try {
         const requestedModel = decodeURIComponent(url.pathname.slice('/v1/models/'.length));
         const allProviders = await getAllProviders();
-        await initAllKeyPools(allProviders);
-        const poolStats = getKeyPoolStats();
         const created = Math.floor(Date.now() / 1000);
 
         for (const [providerId, pConfig] of Object.entries(allProviders)) {
           const found = (pConfig.models || []).find((m) => m.id === requestedModel);
           if (found) {
+            await getKeyPool(pConfig);
+            const poolStats = getKeyPoolStats();
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(
               JSON.stringify({
@@ -327,9 +328,22 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
             ? 'responses'
             : 'chat';
       const startTime = Date.now();
+      const clientAbortController = new AbortController();
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          clientAbortController.abort();
+        }
+      };
+      res.once('close', onResClose);
+
       try {
+        const headerSizeCheck = validateContentLengthHeader(webHeaders);
+        if (!headerSizeCheck.valid) {
+          throw new RelayError(headerSizeCheck.error || 'Payload too large', 'invalid_request_error', 400);
+        }
+
         const rawBody = await readNodeRequestBody(req);
-        const sizeCheck = validateRequestSize(rawBody.length);
+        const sizeCheck = validateRequestSize(Buffer.byteLength(rawBody, 'utf8'));
         if (!sizeCheck.valid) {
           throw new RelayError(sizeCheck.error || 'Payload too large', 'invalid_request_error', 400);
         }
@@ -352,7 +366,8 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
           apiType,
           userAgent,
           rawBody,
-          passthroughHeaders
+          passthroughHeaders,
+          clientAbortController.signal
         );
         const latencyMs = Date.now() - startTime;
 
@@ -366,51 +381,82 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
           });
           const reader = response.body.getReader();
           let streamBytes = 0;
-          req.on('close', () => {
+          let clientClosed = clientAbortController.signal.aborted;
+          const onStreamAbort = () => {
+            clientClosed = true;
             reader.cancel().catch(() => {});
             abortUpstream?.();
-          });
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              streamBytes += value.byteLength;
-              res.write(Buffer.from(value));
-            }
+          };
+          if (clientClosed) {
+            onStreamAbort();
+          } else {
+            clientAbortController.signal.addEventListener('abort', onStreamAbort, { once: true });
           }
-          res.end();
-          recordLocalUsage({
-            provider: provider.name,
-            model: body.model,
-            apiKeyHash: apiKey.hash,
-            statusCode: response.status,
-            promptTokens: Math.max(1, Math.ceil(rawBody.length / 4)),
-            completionTokens: Math.max(1, Math.round(streamBytes / 20)),
-            latencyMs: Date.now() - startTime,
-            isStream: true,
-          });
-          return;
-        }
-
-        let responseText = await response.text();
-        if (response.ok) {
           try {
-            const parsed = JSON.parse(responseText);
-            if (apiType === 'chat' && provider.headerFormat === 'anthropic') {
-              responseText = JSON.stringify(transformAnthropicMessageToOpenAIChat(parsed, body.model));
-            } else if (apiType === 'anthropicMessages' && provider.headerFormat !== 'anthropic') {
-              responseText = JSON.stringify(transformOpenAIToAnthropic(parsed, body.model));
+            while (!clientClosed) {
+              const { done, value } = await reader.read();
+              if (done || clientClosed) break;
+              if (value) {
+                streamBytes += value.byteLength;
+                // Zero-copy Uint8Array write with downstream backpressure
+                if (!res.write(value)) {
+                  await new Promise<void>((resolve) => {
+                    const onDone = () => {
+                      res.off('drain', onDone);
+                      res.off('close', onDone);
+                      res.off('error', onDone);
+                      resolve();
+                    };
+                    res.once('drain', onDone);
+                    res.once('close', onDone);
+                    res.once('error', onDone);
+                  });
+                }
+              }
             }
+          } finally {
+            clientAbortController.signal.removeEventListener('abort', onStreamAbort);
+            if (!res.writableEnded) res.end();
+          }
+          if (isCloudConnected) {
             recordLocalUsage({
               provider: provider.name,
               model: body.model,
               apiKeyHash: apiKey.hash,
               statusCode: response.status,
-              promptTokens: Number(parsed?.usage?.prompt_tokens ?? parsed?.usage?.input_tokens ?? 0),
-              completionTokens: Number(parsed?.usage?.completion_tokens ?? parsed?.usage?.output_tokens ?? 0),
-              latencyMs,
-              isStream: false,
+              promptTokens: Math.max(1, Math.ceil(rawBody.length / 4)),
+              completionTokens: Math.max(1, Math.round(streamBytes / 20)),
+              latencyMs: Date.now() - startTime,
+              isStream: true,
             });
+          }
+          return;
+        }
+
+        let responseText = await response.text();
+        const needsChatFromAnthropic = apiType === 'chat' && provider.headerFormat === 'anthropic';
+        const needsAnthropicFromOpenAI = apiType === 'anthropicMessages' && provider.headerFormat !== 'anthropic';
+        // Skip JSON.parse entirely in standalone mode when no protocol translation is needed.
+        if (response.ok && (needsChatFromAnthropic || needsAnthropicFromOpenAI || isCloudConnected)) {
+          try {
+            const parsed = JSON.parse(responseText);
+            if (needsChatFromAnthropic) {
+              responseText = JSON.stringify(transformAnthropicMessageToOpenAIChat(parsed, body.model));
+            } else if (needsAnthropicFromOpenAI) {
+              responseText = JSON.stringify(transformOpenAIToAnthropic(parsed, body.model));
+            }
+            if (isCloudConnected) {
+              recordLocalUsage({
+                provider: provider.name,
+                model: body.model,
+                apiKeyHash: apiKey.hash,
+                statusCode: response.status,
+                promptTokens: Number(parsed?.usage?.prompt_tokens ?? parsed?.usage?.input_tokens ?? 0),
+                completionTokens: Number(parsed?.usage?.completion_tokens ?? parsed?.usage?.output_tokens ?? 0),
+                latencyMs,
+                isStream: false,
+              });
+            }
           } catch {
             // Non-JSON upstream body; forward as-is
           }
@@ -423,6 +469,9 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
         });
         res.end(responseText);
       } catch (err) {
+        if (res.writableEnded || clientAbortController.signal.aborted) {
+          return;
+        }
         if (err instanceof RelayError) {
           res.writeHead(err.status, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: { message: err.message, type: err.type, code: err.status } }));
@@ -430,6 +479,8 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
         }
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'Internal relay error.', type: 'server_error', code: 500 } }));
+      } finally {
+        res.off('close', onResClose);
       }
       return;
     }
@@ -437,6 +488,10 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'Not Found', type: 'not_found_error', code: 404 } }));
   });
+
+  // Keep local agent connections warm across tool-call pauses
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -449,7 +504,13 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
           if (heartbeatInterval) clearInterval(heartbeatInterval);
           configSource.dispose?.();
           setDefaultConfigStore(null);
-          return new Promise((done) => server.close(() => done()));
+          return new Promise((done) => {
+            server.close(() => done());
+            // Immediately close idle keep-alive sockets instead of stalling 4-65s on shutdown
+            if (typeof server.closeIdleConnections === 'function') {
+              server.closeIdleConnections();
+            }
+          });
         },
       });
     });

@@ -3,9 +3,7 @@
 // ============================================================
 
 import { loadProfile, loadOrCreateProfile } from './profile.js';
-import { startLocalServer } from './server.js';
 import { resolveConfigSource } from '../lib/config-resolver.js';
-import { interactiveConfigSetup } from '../lib/interactive-config.js';
 
 export interface StartCommandOptions {
   config?: string;
@@ -45,6 +43,7 @@ export async function startCommand(options: StartCommandOptions = {}) {
 
   if (!configSource) {
     if (process.stdin.isTTY && process.stdout.isTTY) {
+      const { interactiveConfigSetup } = await import('../lib/interactive-config.js');
       const configured = await interactiveConfigSetup();
       if (configured) {
         configSource = resolveConfigSource({
@@ -70,6 +69,7 @@ export async function startCommand(options: StartCommandOptions = {}) {
   console.log(`   Config: ${configSource.describe()}`);
   console.log(`   Listen: http://${profile.listenHost}:${profile.listenPort}\n`);
 
+  const { startLocalServer } = await import('./server.js');
   const server = await startLocalServer({
     profile,
     configArg: options.config,
