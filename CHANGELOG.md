@@ -8,6 +8,32 @@
 
 （暂无）
 
+## [3.1.0] - 2026-12-06
+
+### Added
+- **CLI 代码分割预打包启动**：新增 `scripts/build-cli.mjs` 与 `pnpm run build:cli`，`cli/bin.mjs` 默认以进程内直跑预打包 ESM 产物（并支持源码变更自动原子重编），将 `airelay --help` / `local:status` 启动耗时从 ~540ms 降至 ~33ms（16× 提速）。
+- **健康历史按需拉取**：`GET /api/admin/provider-health` 新增可选 `historyLimit` 查询参数，Admin 健康面板默认传 `?historyLimit=20`，避免每次拉取 336 条/厂商的冗余历史记录。
+
+### Changed
+- **API Relay 热路径与流式背压优化**：
+  - `src/lib/cf-env.ts` 直接读取 `globalThis[Symbol.for('__cloudflare-context__')]` 并缓存模块查找，消除 Docker / VPS / CLI / 测试环境单请求 10–25 次 `require()` 与异常开销；`createAfterStreamHook()` 同步覆盖 Vercel `after()` 与 Cloudflare `ctx.waitUntil`。
+  - `/v1/*` 并行化前置配置/模型解析及鉴权后的 storage 初始化与 body 读取；仅在主节点限流或失败时惰性加载 fallback 链；非流式与流式用量/请求日志及重试错误上报统一移至 `runAfterResponse()` / `afterStream` 后台执行。
+  - `resolver.ts` 预建 O(1) 精确模型索引表并缓存前缀与 `normalizeUpstreamBase`；缓存优先级规则正则与 HMAC `CryptoKey`；`/v1/messages` token 估算改为零分配整数计数并惰性计算；移除 base64 图片校验的 `url.slice()` 大字符串拷贝；跨协议流式转换（OpenAI↔Anthropic）改用 `pull()` 背压模型。
+  - 统一将 `concurrency`、`batchRecorder`、`requestLogStores`、`routeEngine`、`_adminCache`、`healthCache`、`fileKVInstances` 共享到 `globalThis`，并在 Node/Vercel 启用 Singleflight（Cloudflare Workers 上遵守 `workerd` IoContext 隔离）。
+- **存储适配层与 Admin 控制台提速**：
+  - `PostgresKVAdapter.pipeline()` 将连续 `get`/`hgetall`/`smembers` 合并为单条 `SELECT ... WHERE key = ANY($1)` 查询；`importStatsData` Postgres 同步改为去重后的多行批量 `INSERT`。
+  - `FileKVAdapter` 缓存 `fs`/`path`、在 `mget`/`pipeline` 中用引用计数消除 N+1 `fs.stat()`、节流外部文件检测（500ms）与写防抖（250ms）。
+  - `PostgresRequestLogStore` 补齐 15s `captureCache` 并改为每 10 次写入执行单条 `OFFSET` 清理；`probeAllProviders` 改为受控并发探测（CF 限 4 / Node 限 5）并合并 `set(..., { ex })` 写操作；移除 `/api/admin/security` 未使用的死查询。
+  - Admin 控制台使用 `next/dynamic` 按需拆分全部 11 个 Tab、`TokenTrendChart`（`recharts`）与条件挂载的 `CustomProviderModal`（`/admin` 首屏 38.4 kB）；15s 自动轮询限定在 Overview/Keys Tab；消除路由 Tab 重复请求及 `RequestLogsTab` 逐行创建 `Intl.DateTimeFormat`。
+- **本地代理服务与构建 / 测试 / CI 提速**：
+  - `cli/local/server.ts` 补齐关闭时 `closeIdleConnections()`（消除 4s 停顿）、`res.once('close')` 断连取消上游、零拷贝流式背压与 65s keep-alive。
+  - 配置 `optimizePackageImports: ['recharts']`、Vitest `pool: 'threads'`、CI 与 `scripts/ci-local.sh` 并行执行 `lint` / `next typegen && tsc` / `test` 并启用 `SKIP_NEXT_CHECKS=1` 构建缓存、`deploy-cf.yml` 补全 `cache: pnpm` 与前置 secrets 校验、`Dockerfile` 接入 BuildKit 缓存挂载并收紧 `.dockerignore`。
+
+### Fixed
+- **限流双倍扣减修复**：修复 `relayRequest` 主路径与 `tryProviderWithRetries` 首次尝试重复调用 `checkRateLimit` 导致单 Provider 实际吞吐减半（60 req/min 变 30 req/min）的问题。
+- **Smart Routing 空样本缓存穿透**：修复 `latency-tracker.ts` 未缓存空历史数组导致每次智能路由触发 3×P 远端查询的问题。
+- **Cloudflare KV-only 用量落库**：确保未绑定 D1 的 Cloudflare KV-only 部署也能通过直写路径正常持久化用量。
+
 ## [3.0.0] - 2026-11-30
 
 ### Breaking Changes / 升级注意事项
