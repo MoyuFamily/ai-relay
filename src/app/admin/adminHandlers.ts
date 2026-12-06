@@ -175,10 +175,10 @@ export function useAdminHandlers(apiKey: string, t: any) {
             ? (t.msgKeyAlreadyExists || resData.message || t.msgKeyAdded)
             : t.msgKeyAdded);
       setNewKeyInput('');
-      setConfigMessage({ text: batchMessage, type: 'success' });
-      showToast(batchMessage, 'success');
       await fetchProviderConfig(selectedProvider);
       await fetchData(true);
+      setConfigMessage({ text: batchMessage, type: 'success' });
+      showToast(batchMessage, 'success');
       return true;
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : t.alertAddFailed;
@@ -360,10 +360,10 @@ export function useAdminHandlers(apiKey: string, t: any) {
         throw new Error(addData.error?.message || t.alertAddFailed);
       }
       setNewKeyInput('');
-      setConfigMessage({ text: t.msgKeyAdded, type: 'success' });
-      showToast(t.msgKeyAdded, 'success');
       await fetchProviderConfig(selectedProvider);
       await fetchData(true);
+      setConfigMessage({ text: t.msgKeyAdded, type: 'success' });
+      showToast(t.msgKeyAdded, 'success');
       return { ok: true };
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : t.alertTestError;
