@@ -61,6 +61,7 @@ const result = spawnSync(
     '--format=esm',
     '--target=node18',
     '--minify-syntax',
+    `--define:__AIRELAY_VERSION__=${JSON.stringify(pkgVersion)}`,
     '--banner:js=import { createRequire as __airelayCreateRequire } from "node:module"; const require = __airelayCreateRequire(import.meta.url);',
     '--external:@opennextjs/cloudflare',
     '--external:next/*',
@@ -146,56 +147,122 @@ if (fs.existsSync(licenseSrc)) {
   fs.copyFileSync(licenseSrc, path.join(outRoot, 'LICENSE'));
 }
 
-// Generate focused npm README.md
-const npmReadme = `# @moyutech/airelay
+// Generate rich, visual npm README.md (uses absolute GitHub raw URLs for images)
+const npmReadme = `<div align="center">
 
-**Lightweight local AI API gateway CLI** (\`airelay\`) from [MoyuFamily/ai-relay](https://github.com/MoyuFamily/ai-relay) — one local endpoint (\`http://127.0.0.1:3147\`) for OpenAI, Anthropic (Claude), Google Gemini, DeepSeek, OpenRouter, and custom compatible providers.
+<img src="https://raw.githubusercontent.com/MoyuFamily/ai-relay/main/docs/assets/logo-banner.svg" alt="AI Relay" width="320">
 
-- **Zero dependencies & instant startup** — pre-bundled ESM, runs in ~35ms via \`npx\` or global install
-- **Bidirectional OpenAI ↔ Anthropic translation** — use OpenAI-compatible relays inside Claude Code, or Claude models via OpenAI SDKs
-- **Multi-key rotation & failover** — round-robin key pools, automatic 429/5xx cooldowns, model aliases, and cross-provider fallback chains
-- **Optional cloud sync** — pair with your self-hosted or free Cloudflare Workers / Vercel AI Relay console via \`airelay login\`
+### \`@moyutech/airelay\` — Lightweight Personal AI API Gateway CLI
 
-## Quick Start
+**One local endpoint (\`http://127.0.0.1:3147\`) for OpenAI, Anthropic (Claude), Google Gemini, DeepSeek, OpenRouter & custom compatible relays.**
+
+[![npm version](https://img.shields.io/npm/v/%40moyutech%2Fairelay?color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
+[![npm downloads](https://img.shields.io/npm/dm/%40moyutech%2Fairelay?color=blue)](https://www.npmjs.com/package/@moyutech/airelay)
+[![GitHub Stars](https://img.shields.io/github/stars/MoyuFamily/ai-relay?style=flat&color=f59e0b)](https://github.com/MoyuFamily/ai-relay)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/MoyuFamily/ai-relay/blob/main/LICENSE)
+
+[GitHub Repository](https://github.com/MoyuFamily/ai-relay) · [Full CLI Guide (中文)](https://github.com/MoyuFamily/ai-relay/blob/main/CLI_GUIDE.md) · [Deploy Free Web Console](#want-a-visual-web-console)
+
+</div>
+
+---
+
+## ✨ Why \`@moyutech/airelay\`?
+
+- **⚡ Zero Dependencies & ~35ms Startup** — Pre-bundled code-split ESM (~100 KB); runs instantly via \`npx\` or global install without pulling heavy runtimes.
+- **🔀 Bidirectional OpenAI ↔ Anthropic Translation** — Connect **Claude Code** (\`/v1/messages\`) to any OpenAI-compatible upstream (DeepSeek, OpenRouter, NewAPI relays, etc.), or call Claude via OpenAI SDKs.
+- **🛡️ Multi-Key Rotation & Auto-Failover** — Round-robin key pools, automatic \`429\`/\`5xx\` cooldowns, model aliases, and cycle-safe cross-provider fallback chains.
+- **💻 Local Direct Execution (No Serverless Timeouts)** — Streams straight from your machine with zero Vercel/Cloudflare timeout limits or invocation quotas.
+- **☁️ Optional Cloud Admin Sync** — Pair with your self-hosted or free Cloudflare Workers / Vercel AI Relay console via \`airelay login\` to sync keys & routing rules every 30s.
+
+---
+
+## 🚀 Quick Start
 
 \`\`\`bash
-# Run directly with npx (no clone needed)
+# Option 1: Run directly with npx (no install needed)
 npx @moyutech/airelay init
 npx @moyutech/airelay local:start
 
-# Or install globally (provides the \`airelay\` command)
+# Option 2: Install globally (exposes the \`airelay\` command)
 npm install -g @moyutech/airelay
 airelay init && airelay local:start
+
+# Option 3: Zero-config start using inline environment variables
+OPENAI_KEYS="sk-key-1,sk-key-2" CLAUDE_KEYS="sk-ant-key-1" npx @moyutech/airelay local:start
 \`\`\`
 
-### Connect Claude Code / Codex / OpenAI SDK
+---
+
+## 🔌 Connect Coding Agents & Clients
+
+### Claude Code (\`/v1/messages\`)
 
 \`\`\`bash
-# Claude Code (Anthropic Messages API)
 export ANTHROPIC_BASE_URL="http://127.0.0.1:3147"
 export ANTHROPIC_API_KEY="local-relay"
 claude
+\`\`\`
 
-# Auto-configure Codex / check setup
+### Codex CLI
+
+\`\`\`bash
 airelay agent:install codex
 airelay agent:doctor codex
 \`\`\`
 
-### Pair with Cloud / Self-Hosted Admin Console (Optional)
+### OpenAI SDK / Cursor / Cherry Studio / curl
+
+\`\`\`bash
+curl -X POST http://127.0.0.1:3147/v1/chat/completions \\
+  -H "Authorization: Bearer local-relay" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"gpt-6-luna","messages":[{"role":"user","content":"Hello!"}]}'
+\`\`\`
+
+---
+
+## 📋 CLI Commands
+
+| Command | Description |
+| :--- | :--- |
+| \`airelay init\` | Interactive wizard to create \`~/.ai-relay/relay-config.json\` |
+| \`airelay local:start [-p 3147] [-c <config>]\` | Start local HTTP gateway (OpenAI & Anthropic endpoints) |
+| \`airelay local:status\` | Inspect current device profile, listen address & active config source |
+| \`airelay login <cloud-url>\` | Bind this machine to a cloud or self-hosted AI Relay Admin console |
+| \`airelay agent:install <codex \\| claude-code>\` | Auto-configure Codex (with backup) or print Claude Code env snippet |
+| \`airelay agent:doctor <codex \\| claude-code>\` | Verify local agent configuration and connectivity |
+| \`airelay agent:uninstall <codex \\| claude-code>\` | Cleanly remove AI Relay configuration from local agent |
+
+---
+
+## ☁️ Want a Visual Web Console?
+
+Deploy the full **AI Relay** web gateway + visual Admin Console (key pools, live testing, health probes, Smart Routing, usage analytics, Slack/Feishu/WeCom/DingTalk alerts) in **30 seconds for free**:
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/MoyuFamily/ai-relay)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/MoyuFamily/ai-relay&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22upstash%22%2C%22productSlug%22%3A%22upstash-kv%22%2C%22protocol%22%3A%22storage%22%7D%5D)
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/MoyuFamily/ai-relay/main/docs/assets/screenshots/admin-overview.png" alt="AI Relay Admin Console" width="820">
+</div>
+
+Then pair your local CLI to your deployed console:
 
 \`\`\`bash
 airelay login https://your-relay.example.com
 airelay local:start
 \`\`\`
 
-## Want a Visual Web Console (Free on Cloudflare / Vercel / Docker)?
+---
 
-Deploy the full AI Relay gateway + Admin Console in 30 seconds:
-👉 **https://github.com/MoyuFamily/ai-relay**
+## ⭐ Support & License
 
-## License
+If \`@moyutech/airelay\` saves you time, please consider starring the repo on GitHub:
+👉 **[github.com/MoyuFamily/ai-relay](https://github.com/MoyuFamily/ai-relay)**
 
-MIT
+Licensed under [MIT](https://github.com/MoyuFamily/ai-relay/blob/main/LICENSE).
 `;
 
 fs.writeFileSync(path.join(outRoot, 'README.md'), npmReadme);
