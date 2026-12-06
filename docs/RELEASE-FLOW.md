@@ -14,6 +14,24 @@ feature/* (或小改动直接提交) ──▶ main ──▶ CI 验证 & 自动
    - **Vercel**：自动从 `main` 构建上线。
    - **Cloudflare Workers**：通过一键部署关联 GitHub 仓库后，由 Cloudflare Workers Builds 自动执行 `pnpm run build`（自动识别 `WORKERS_CI=1` 走 OpenNext 构建）与 `npx wrangler deploy` 上线；旧版 Cloudflare Pages 用户继续兼容 [deploy-cf.yml](../.github/workflows/deploy-cf.yml)。
    - **Docker (GHCR)**：[docker-publish.yml](../.github/workflows/docker-publish.yml) 自动构建并推送 `latest` 多架构镜像。
+   - **npm CLI (`airelay`)**：[npm-publish.yml](../.github/workflows/npm-publish.yml) 在推送 `v*` Tag 或手动触发 `workflow_dispatch` 时，自动执行 `pnpm run pack:cli`、校验零依赖压缩包并发布至 npm（需在仓库 Secrets 中配置 `NPM_TOKEN`）。
+
+## 首次手动发布 `airelay` 到 npm
+
+如需立即占位并发布独立 CLI 包（无需等打 Tag）：
+
+```bash
+# 1. 登录 npm 账号（如尚未登录）
+npm login
+
+# 2. 构建零依赖独立发布目录 dist-npm/
+pnpm run pack:cli
+
+# 3. 检查打包内容并公开发布
+npm publish dist-npm --access public
+```
+
+发布完成后，用户即可通过 `npx airelay init` 或 `npm install -g airelay` 零 clone 直接使用。后续在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加 `NPM_TOKEN`（Granular Access Token，具备 `airelay` 包写权限），每次推送 `v*` Tag 即会自动同步发版。
 
 ## 版本号发布（可选）
 

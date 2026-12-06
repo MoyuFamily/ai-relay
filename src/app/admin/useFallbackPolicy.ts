@@ -11,6 +11,7 @@
 
 'use client';
 
+import { adminApiUrl } from './lib/api-url';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { ProviderFallbacks } from './types';
 
@@ -45,7 +46,7 @@ export function useFallbackPolicy(apiKey: string, t: any, authenticated: boolean
     setOperationLoading(true);
     setConfigMessage(null);
     try {
-      const res = await fetch(`/api/admin/providers/${providerId}/fallbacks`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${providerId}/fallbacks`), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });
@@ -83,7 +84,7 @@ export function useFallbackPolicy(apiKey: string, t: any, authenticated: boolean
     setOperationLoading(true);
     setConfigMessage(null);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProvider}/fallbacks`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/fallbacks`), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -110,7 +111,7 @@ export function useFallbackPolicy(apiKey: string, t: any, authenticated: boolean
     setOperationLoading(true);
     setConfigMessage(null);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProvider}/fallbacks`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/fallbacks`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${apiKey}` },
       });

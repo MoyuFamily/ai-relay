@@ -1,3 +1,4 @@
+import { adminApiUrl } from '../lib/api-url';
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 
 // ── Types ──────────────────────────────────────────────────
@@ -5,7 +6,7 @@ interface RequestLogEntry {
   traceId: string; timestamp: string; provider?: string; model?: string; status: 'success' | 'error';
   httpStatus: number; latencyMs: number; totalTokens?: number; errorType?: string; errorMessage?: string; diagnostic?: string;
 }
-interface Props { t: any; }
+interface Props { t: any; apiKey?: string; demoMode?: boolean; }
 
 // ── localStorage helpers ───────────────────────────────────
 const STORAGE_KEY = 'airelay_request_logs';
@@ -84,7 +85,7 @@ function formatRequestTime(timestamp: string): string {
 }
 
 // ── Component ──────────────────────────────────────────────
-export default function RequestLogsTab({ t }: Props) {
+export default function RequestLogsTab({ t, apiKey, demoMode }: Props) {
   const [items, setItems] = useState<RequestLogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
@@ -94,44 +95,60 @@ export default function RequestLogsTab({ t }: Props) {
   const [maxInput, setMaxInput] = useState(() => String(getMaxEntries()));
   const mountedRef = useRef(false);
 
-  // Load from localStorage on mount
+  // Load from localStorage on mount (skip in demo mode so sample logs stay clean)
   useEffect(() => {
-    setItems(loadLogs());
-  }, []);
+    if (!demoMode) {
+      setItems(loadLogs());
+    }
+  }, [demoMode]);
 
   // Fetch from API, merge into localStorage
   const fetchAndMerge = useCallback(async () => {
     setLoading(true);
     try {
-      const cached = localStorage.getItem('airelay_admin_key');
-      if (!cached) return;
+      const cached = apiKey || localStorage.getItem('airelay_admin_key');
+      if (!cached && !demoMode) return;
 
       const max = getMaxEntries();
       const params = new URLSearchParams({ status: 'all', limit: String(max) });
-      // Enable capture and fetch existing logs in parallel instead of a sequential waterfall
-      const [, res] = await Promise.all([
-        fetch('/api/admin/request-logs', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${cached}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ action: 'enable_capture', ttl: 300 }),
-        }).catch(() => null),
-        fetch(`/api/admin/request-logs?${params.toString()}`, {
-          headers: { Authorization: `Bearer ${cached}` },
+      const headers: Record<string, string> = cached ? { Authorization: `Bearer ${cached}` } : {};
+
+      let res: Response;
+      if (demoMode) {
+        res = await fetch(adminApiUrl(`/api/admin/request-logs?${params.toString()}`), {
+          headers,
           cache: 'no-store',
-        }),
-      ]);
+        });
+      } else {
+        // Enable capture and fetch existing logs in parallel instead of a sequential waterfall
+        [, res] = await Promise.all([
+          fetch(adminApiUrl('/api/admin/request-logs'), {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ action: 'enable_capture', ttl: 300 }),
+          }).catch(() => null),
+          fetch(adminApiUrl(`/api/admin/request-logs?${params.toString()}`), {
+            headers,
+            cache: 'no-store',
+          }),
+        ]);
+      }
       if (!res.ok) return;
       const json = await res.json();
       const incoming: RequestLogEntry[] = json.items || [];
-      const merged = mergeLogs(loadLogs(), incoming, max);
-      saveLogs(merged);
-      setItems(merged);
+      if (demoMode) {
+        setItems(incoming);
+      } else {
+        const merged = mergeLogs(loadLogs(), incoming, max);
+        saveLogs(merged);
+        setItems(merged);
+      }
     } catch { /* silent */ }
     finally { setLoading(false); }
-  }, []);
+  }, [apiKey, demoMode]);
 
   // Fetch on first mount & tab switch
   useEffect(() => {

@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import { useState, useEffect, useCallback, useMemo, memo } from 'react';
 import {
   AreaChart,
@@ -179,7 +180,7 @@ function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChartProps) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/admin/usage-trend?granularity=${granularity}&range=${range}`, {
+      const res = await fetch(adminApiUrl(`/api/admin/usage-trend?granularity=${granularity}&range=${range}`), {
         headers: { Authorization: `Bearer ${apiKey}` },
       });
       if (!res.ok) throw new Error('Failed to fetch trend data');

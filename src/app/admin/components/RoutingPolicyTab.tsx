@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import { useState, useEffect } from 'react';
 import type { AdminData, PriorityRule, PriorityRuleConflict } from '../types';
 import PriorityRulesTab from './PriorityRulesTab';
@@ -56,7 +57,7 @@ export default function RoutingPolicyTab(props: RoutingPolicyTabProps) {
     let mounted = true;
     (async () => {
       try {
-        const res = await fetch('/api/admin/routing', {
+        const res = await fetch(adminApiUrl('/api/admin/routing'), {
           headers: { Authorization: `Bearer ${apiKey}` },
           cache: 'no-store',
         });
@@ -80,7 +81,7 @@ export default function RoutingPolicyTab(props: RoutingPolicyTabProps) {
     setLoading(true);
     setModeMessage(null);
     try {
-      const res = await fetch('/api/admin/routing', {
+      const res = await fetch(adminApiUrl('/api/admin/routing'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',

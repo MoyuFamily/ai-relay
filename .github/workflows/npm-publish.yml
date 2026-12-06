@@ -1,0 +1,77 @@
+name: Publish CLI to npm (airelay)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and pack without publishing to npm"
+        type: boolean
+        default: false
+      version_override:
+        description: "Optional semver override (e.g. 3.1.1); defaults to package.json version"
+        type: string
+        default: ""
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Pack & Publish airelay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build standalone airelay package
+        run: |
+          if [ -n "${{ inputs.version_override }}" ]; then
+            pnpm run pack:cli -- --version "${{ inputs.version_override }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            pnpm run pack:cli -- --version "${GITHUB_REF_NAME#v}"
+          else
+            pnpm run pack:cli
+          fi
+
+      - name: Smoke-test unpacked zero-dependency tarball
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          (cd dist-npm && npm pack --pack-destination "$TMP_DIR")
+          mkdir -p "$TMP_DIR/unpacked"
+          tar -xzf "$TMP_DIR"/airelay-*.tgz -C "$TMP_DIR/unpacked"
+          node "$TMP_DIR/unpacked/package/bin/airelay.mjs" --version
+          node "$TMP_DIR/unpacked/package/bin/airelay.mjs" --help > /dev/null
+          node "$TMP_DIR/unpacked/package/bin/airelay.mjs" local:status > /dev/null
+          rm -rf "$TMP_DIR"
+
+      - name: Publish to npm
+        if: ${{ inputs.dry_run != true }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not set; skipping publish. Configure NPM_TOKEN in repository secrets or run 'npm publish dist-npm --access public' locally." >&2
+            exit 0
+          fi
+          npm publish dist-npm --access public --provenance

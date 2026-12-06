@@ -4,8 +4,9 @@
 
 **Lightweight personal AI API gateway — one endpoint for all your LLM providers**
 
-[![Version](https://img.shields.io/badge/Version-2.15.0-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.1.0-green.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/MoyuFamily/ai-relay?style=flat&color=f59e0b)](https://github.com/MoyuFamily/ai-relay/stargazers)
 
 **English** · [中文](README_CN.md)
 

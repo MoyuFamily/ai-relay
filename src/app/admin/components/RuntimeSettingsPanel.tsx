@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useCallback, useEffect, useState } from 'react';
 
 interface RuntimeSettingsData {
@@ -100,7 +101,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
   const loadSettings = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/settings', {
+      const res = await fetch(adminApiUrl('/api/admin/settings'), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });
@@ -165,7 +166,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
         selfHostedProbeIntervalMinutes: selfHostedProbeIntervalMinutes.trim() === '' ? null : Number(selfHostedProbeIntervalMinutes.trim()),
         apiKeyMinLength: apiKeyMinLength.trim() === '' ? null : Number(apiKeyMinLength.trim()),
       };
-      const res = await fetch('/api/admin/settings', {
+      const res = await fetch(adminApiUrl('/api/admin/settings'), {
         method: 'PUT',
         headers: {
           Authorization: `Bearer ${apiKey}`,

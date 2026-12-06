@@ -96,6 +96,33 @@
 
 ---
 
-## 4. 获取更多帮助
+## 4. 选型对比与公开演示模式
+
+### AI Relay 与 New API / LiteLLM / OpenRouter 有什么区别？
+
+- **vs New API / One API**：New API 偏向「多租户商业中转站 / 分销平台」（计费、充值、用户体系），通常需要自备 VPS + MySQL/Redis；**AI Relay 专注个人与小团队自用网关**，无商业化包袱，支持 30 秒 0 元部署到 Cloudflare Workers / Vercel（也可单容器 Docker 无数据库自托管），并支持一键导入 NewAPI 频道 JSON 与 Cherry Studio 链接。
+- **vs LiteLLM**：LiteLLM 面向企业级与 Python 生态，功能庞大且资源占用较高；AI Relay 基于 TypeScript / Edge-native 架构，冷启动快、内存极轻、自带完整可视化后台与 OpenAI ↔ Anthropic 双向流式协议转换。
+- **vs OpenRouter**：OpenRouter 托管聚合免部署但需支付平台抽成且依赖单一上游；AI Relay 让你把散落的官方 Key、公益站与中转渠道合并为一个高可用入口，密钥完全掌握在自己手里。
+
+---
+
+### 如何在现有 VPS 上同时开放公开只读体验页（`/demo`）而不影响真实 `/admin`？
+
+只需在现有实例的环境变量中增加 `ENABLE_PUBLIC_DEMO=true`（也兼容 `RELAY_DEMO_MODE=true`）并重启容器即可：
+
+```bash
+docker run -d --name ai-relay --restart unless-stopped \
+  -p 3000:3000 \
+  -v ai-relay-data:/app/data \
+  -e ENABLE_PUBLIC_DEMO=true \
+  ghcr.io/moyufamily/ai-relay:latest
+```
+
+- **真实服务完全隔离**：`/admin`、`/api/admin/*`、`/v1/*` 与 `/api/cron/*` 保持原有密钥鉴权与生产数据，不受任何影响。
+- **公开体验页免登录**：访客打开 `/demo` 即可浏览完整只读控制台（请求全部走隔离的 `/api/demo/*` 模拟接口，不触碰真实数据库/密钥，不发起上游请求）；所有写操作返回 `403 demo_read_only`。
+
+---
+
+## 5. 获取更多帮助
 
 如果以上内容未能解决你的问题，欢迎前往 [GitHub Issues](https://github.com/MoyuFamily/ai-relay/issues) 提交反馈，并附上部署方式（Vercel / Cloudflare / Docker 自部署 / 本地 CLI）、复现步骤与脱敏后的错误日志。

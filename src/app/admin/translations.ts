@@ -32,6 +32,12 @@ export const TRANSLATIONS = {
     autoRefreshInfo: '页面激活时每15秒自动刷新 · 数据截至',
     navHome: '首页',
     navLocalRelay: '本地设备',
+    navGithubStar: 'Star',
+    footerStarPrompt: '开源 MIT · 觉得好用？欢迎去 GitHub 点个 ⭐ Star 支持',
+    demoBannerTitle: '只读演示模式',
+    demoBannerDesc: '当前展示模拟数据，所有保存/修改及实时中转调用已禁用。',
+    demoDeployCf: '30秒免费部署 CF',
+    demoDeployVercel: 'Vercel 部署',
 
     // Tab names
     tabSetup: '🚀 初始化向导',
@@ -426,6 +432,12 @@ export const TRANSLATIONS = {
     autoRefreshInfo: 'Auto-refreshes every 15s while active · Data as of',
     navHome: 'Home',
     navLocalRelay: 'Local Relay',
+    navGithubStar: 'Star',
+    footerStarPrompt: 'Open Source (MIT) · Finding AI Relay useful? ⭐ Star on GitHub',
+    demoBannerTitle: 'Read-Only Live Demo',
+    demoBannerDesc: 'Showing sample data. Write operations and live relay calls are disabled.',
+    demoDeployCf: 'Deploy Free on CF',
+    demoDeployVercel: 'Deploy on Vercel',
 
     // Tab names
     tabSetup: '🚀 Setup',

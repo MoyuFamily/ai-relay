@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState } from 'react';
 import type { WebhookConfig } from '../types';
 
@@ -155,7 +156,7 @@ export default function WebhookList({
       if (formTemplate.trim()) body.template = formTemplate.trim();
       if (editingId) body.id = editingId;
 
-      const res = await fetch('/api/admin/webhooks', {
+      const res = await fetch(adminApiUrl('/api/admin/webhooks'), {
         method,
         headers: {
           'Content-Type': 'application/json',
@@ -181,7 +182,7 @@ export default function WebhookList({
   const handleDelete = async (id: string) => {
     if (!confirm(i.confirmDelete)) return;
     try {
-      const res = await fetch('/api/admin/webhooks', {
+      const res = await fetch(adminApiUrl('/api/admin/webhooks'), {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
@@ -204,7 +205,7 @@ export default function WebhookList({
     setTestingId(webhookId);
     setTestResult(null);
     try {
-      const res = await fetch('/api/admin/webhooks/test', {
+      const res = await fetch(adminApiUrl('/api/admin/webhooks/test'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -224,7 +225,7 @@ export default function WebhookList({
 
   const handleToggleEnabled = async (wh: WebhookConfig) => {
     try {
-      const res = await fetch('/api/admin/webhooks', {
+      const res = await fetch(adminApiUrl('/api/admin/webhooks'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',

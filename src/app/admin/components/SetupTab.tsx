@@ -1,3 +1,4 @@
+import { adminApiUrl } from '../lib/api-url';
 import { useEffect, useMemo, useState } from 'react';
 import type { ProviderInfo } from '../types';
 
@@ -336,7 +337,7 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
     setTestRunning(true);
     setTestResult(null);
     try {
-      const res = await fetch(`/api/admin/providers/${encodeURIComponent(selectedTestProvider.id)}/keys/test`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${encodeURIComponent(selectedTestProvider.id)}/keys/test`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

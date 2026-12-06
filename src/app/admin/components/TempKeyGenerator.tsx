@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState } from 'react';
 
 interface TempKeyGeneratorProps {
@@ -28,7 +29,7 @@ export default function TempKeyGenerator({
     setGeneratedKeyExpires('');
     setCopied(false);
     try {
-      const res = await fetch('/api/admin/temp-keys', {
+      const res = await fetch(adminApiUrl('/api/admin/temp-keys'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

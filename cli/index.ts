@@ -20,7 +20,23 @@ const program = new Command();
 program
   .name('airelay')
   .version(pkg.version)
-  .description('AI Relay Local Runtime CLI');
+  .description('AI Relay Local Runtime CLI')
+  .addHelpText(
+    'after',
+    `
+Quick Start:
+  1. Run setup wizard:          airelay init
+  2. Start local gateway:       airelay local:start
+  3. Connect Claude Code/Codex: airelay agent:install claude-code
+                                airelay agent:install codex
+
+Sync with Cloud / Self-Hosted Admin (optional):
+  airelay login https://your-relay.example.com && airelay local:start
+
+Docs & Free 1-Click Web Console:
+  https://github.com/MoyuFamily/ai-relay
+`
+  );
 
 program
   .command('init')

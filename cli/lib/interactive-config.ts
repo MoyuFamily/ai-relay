@@ -174,8 +174,10 @@ async function setupLocalConfig(rl: readline.Interface): Promise<boolean> {
     await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
     await fs.writeFile(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
     console.log(`\n✅ Config created: ${configPath}`);
-    console.log('\n👉 Start the local relay with:');
-    console.log('   airelay local:start\n');
+    console.log('\n👉 Next steps:');
+    console.log('   1. Start the local gateway:  airelay local:start');
+    console.log('   2. Connect Claude Code:      airelay agent:install claude-code');
+    console.log('   3. Connect Codex:            airelay agent:install codex\n');
     return Object.keys(config.providers!).length > 0;
   } catch (err) {
     console.error(`\n❌ Failed to create config: ${(err as Error).message}\n`);

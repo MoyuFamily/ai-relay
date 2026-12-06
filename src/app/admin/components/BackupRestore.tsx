@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState, useRef } from 'react';
 
 interface BackupRestoreProps {
@@ -23,7 +24,7 @@ export default function BackupRestore({ apiKey, lang, t, onRefreshData }: Backup
     setBackupLoading(true);
     setMessage(null);
     try {
-      const res = await fetch('/api/admin/backup', {
+      const res = await fetch(adminApiUrl('/api/admin/backup'), {
         headers: {
           Authorization: `Bearer ${apiKey}`,
         },
@@ -85,7 +86,7 @@ export default function BackupRestore({ apiKey, lang, t, onRefreshData }: Backup
         return;
       }
 
-      const res = await fetch('/api/admin/backup', {
+      const res = await fetch(adminApiUrl('/api/admin/backup'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

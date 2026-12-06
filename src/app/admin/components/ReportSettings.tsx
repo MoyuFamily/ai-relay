@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState, useEffect } from 'react';
 
 interface ReportSettingsProps {
@@ -67,7 +68,7 @@ export default function ReportSettings({
   const handleSaveReport = async () => {
     setSavingReport(true);
     try {
-      const res = await fetch('/api/admin/webhooks', {
+      const res = await fetch(adminApiUrl('/api/admin/webhooks'), {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',

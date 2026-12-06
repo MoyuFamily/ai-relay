@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 
 interface ModelKeyTestProps {
@@ -79,7 +80,7 @@ export default function ModelKeyTest({
   const fetchKeys = useCallback(async (providerId: string) => {
     setKeysLoading(true);
     try {
-      const res = await fetch(`/api/admin/providers/${providerId}/keys`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${providerId}/keys`), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });
@@ -128,7 +129,7 @@ export default function ModelKeyTest({
         payload.hash = selectedKeyHash;
       }
 
-      const res = await fetch(`/api/admin/providers/${selectedProviderId}/keys/test`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProviderId}/keys/test`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -168,7 +169,7 @@ export default function ModelKeyTest({
     if (!selectedProviderId || !customKey.trim()) return;
     setSavingKey(true);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProviderId}/keys`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProviderId}/keys`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -222,7 +223,7 @@ export default function ModelKeyTest({
     
     setDeletingKey(true);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProviderId}/keys`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProviderId}/keys`), {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',

@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CartesianGrid,
@@ -93,7 +94,7 @@ export default function UsageReportTab({ apiKey, lang }: Props) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/admin/usage-report?from=${range.from}&to=${range.to}`, {
+      const res = await fetch(adminApiUrl(`/api/admin/usage-report?from=${range.from}&to=${range.to}`), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });
