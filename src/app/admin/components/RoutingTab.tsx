@@ -57,6 +57,7 @@ interface RoutingData {
 interface RoutingTabProps {
   apiKey: string;
   lang: 'zh' | 'en';
+  initialData?: RoutingData | null;
 }
 
 // ============================================================
@@ -243,11 +244,11 @@ const DEFAULT_CONFIG: RoutingConfig = {
 // Component
 // ============================================================
 
-export default function RoutingTab({ apiKey, lang }: RoutingTabProps) {
+export default function RoutingTab({ apiKey, lang, initialData }: RoutingTabProps) {
   const t = T[lang];
 
-  const [data, setData] = useState<RoutingData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<RoutingData | null>(initialData ?? null);
+  const [loading, setLoading] = useState(!initialData);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
@@ -285,8 +286,13 @@ export default function RoutingTab({ apiKey, lang }: RoutingTabProps) {
   }, [apiKey]);
 
   useEffect(() => {
+    if (initialData) {
+      setData(initialData);
+      setLoading(false);
+      return;
+    }
     fetchRouting();
-  }, [fetchRouting]);
+  }, [fetchRouting, initialData]);
 
   // Save config changes. Returns true on success, false on failure.
   const saveConfig = async (updates: Partial<RoutingConfig>): Promise<boolean> => {

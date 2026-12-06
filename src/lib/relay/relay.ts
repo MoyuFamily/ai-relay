@@ -6,7 +6,7 @@ import type { AnthropicMessagesRequest, ChatCompletionRequest, ResponsesAPIReque
 import type { RelayResult, ProviderConfig, ApiKey } from '../providers/types';
 import { resolveProvider, getUpstreamUrl, getUpstreamResponsesUrl, resolveModelAlias, resolveFallbackModel, resolveUpstreamModel, getAllProviders } from '../providers';
 import { selectKey, markCooldown, getKeyPool } from './key-pool';
-import { buildHeaders, transformToAnthropic } from './transform';
+import { buildHeaders, transformToAnthropic, transformAnthropicToOpenAI } from './transform';
 import { RelayError } from '../errors';
 import { KVUsageStorage } from '../usage/storage/kv-storage';
 import { createUsageStorage } from '../usage/factory';
@@ -18,7 +18,10 @@ import {
 } from './rate-limiter';
 import { withConcurrency } from './concurrency';
 import { smartRoute, recordProviderResult, isSmartRoutingConfigured } from '../smart-routing';
-import { isCloudflareSync } from '../cf-env';
+import { isCloudflareSync, runAfterResponse } from '../cf-env';
+import * as adminConfig from '../admin/admin-config';
+import { findMatchingPriorityRule } from '../admin/priority-rules-core';
+import { getCachedRuntimeSettingsSync, getRuntimeSettings } from '../admin/runtime-settings';
 
 // Resolve usage/error storage per call instead of caching at module scope:
 // on Cloudflare Workers, D1 bindings come from request-scoped AsyncLocalStorage
@@ -129,8 +132,6 @@ function shouldFallbackOnTimeout(): boolean {
   const raw = process.env.RELAY_FALLBACK_ON_TIMEOUT?.trim().toLowerCase();
   return raw === 'true' || raw === '1';
 }
-
-import { getCachedRuntimeSettingsSync, getRuntimeSettings } from '../admin/runtime-settings';
 
 function getUpstreamTimeoutMs(): number {
   const settingsTimeout = getCachedRuntimeSettingsSync().upstreamTimeoutMs;
@@ -285,8 +286,8 @@ function recordError(
   keyHash: string,
   statusCode: number,
   reason: string
-): Promise<void> {
-  return getErrorStorage().then(s => s.recordError({ provider, keyHash, statusCode, reason }));
+): void {
+  runAfterResponse(() => getErrorStorage().then((s) => s.recordError({ provider, keyHash, statusCode, reason })));
 }
 
 /**
@@ -307,10 +308,15 @@ export async function relayRequest(
   passthroughHeaders?: Record<string, string>,
   clientSignal?: AbortSignal
 ): Promise<RelayResult> {
-  // Warm runtime settings cache (60s TTL; near-zero cost after first request)
-  await getRuntimeSettings().catch(() => {});
+  // Parallelize independent pre-flight lookups (runtime settings, provider resolution,
+  // model alias, and smart-routing check) into a single concurrent batch.
+  const [, provider, resolvedRequestedModel, smartRoutingConfigured] = await Promise.all([
+    getRuntimeSettings().catch(() => {}),
+    resolveProvider(body.model),
+    resolveModelAlias(body.model),
+    isSmartRoutingConfigured(),
+  ]);
 
-  const provider = await resolveProvider(body.model);
   if (!provider) {
     throw new RelayError(
       `Unknown model: ${body.model}. Supported prefixes: gpt-, claude-, deepseek-, mimo-`,
@@ -320,10 +326,9 @@ export async function relayRequest(
   }
 
   if (apiType === 'anthropicMessages') {
-    const resolvedModel = await resolveModelAlias(body.model);
-    if (!resolvedModel.toLowerCase().startsWith('claude-')) {
+    if (!resolvedRequestedModel.toLowerCase().startsWith('claude-')) {
       throw new RelayError(
-        `/v1/messages requires a claude-* model. Got ${body.model} (resolves to ${resolvedModel}).`,
+        `/v1/messages requires a claude-* model. Got ${body.model} (resolves to ${resolvedRequestedModel}).`,
         'invalid_request_error',
         400
       );
@@ -339,32 +344,16 @@ export async function relayRequest(
   }
 
   let effectiveProvider = provider;
-
-  // Two mutually-exclusive routing modes determine effectiveProvider and fallbackNames.
-  //
-  //   Smart routing (config.enabled):
-  //     Smart routing fully takes over — it picks the primary provider from the
-  //     model-compatible candidate pool and supplies its own scored fallback
-  //     chain. Priority rules and traditional per-provider fallback config are
-  //     ignored entirely in this mode.
-  //
-  //   Traditional mode (default):
-  //     The provider resolved from the model name is used as-is. Its fallback
-  //     chain comes first from a matching priority rule's providerOrder (the
-  //     entries after the current provider), and falls back to the provider's
-  //     own configured/static fallback chain when no priority rule applies.
-  //
-  // The model used for compatibility filtering is the alias-resolved name, so a
-  // `claude-best` alias is restricted to providers that actually serve the real
-  // claude-* model rather than every configured provider.
-  const smartRoutingConfigured = await isSmartRoutingConfigured();
-  let fallbackNames: string[] = [];
+  let allProvidersCache: Record<string, ProviderConfig> | null = null;
+  let precomputedFallbackNames: string[] | null = null;
 
   if (smartRoutingConfigured) {
     try {
-      const resolvedForRouting = await resolveModelAlias(body.model);
-      const routingDecision = await smartRoute(provider.name, resolvedForRouting);
-      const allProviders = await getAllProviders();
+      const [routingDecision, allProviders] = await Promise.all([
+        smartRoute(provider.name, resolvedRequestedModel),
+        getAllProviders(),
+      ]);
+      allProvidersCache = allProviders;
       if (routingDecision.provider !== provider.name) {
         const reroutedProvider = allProviders[routingDecision.provider];
         if (reroutedProvider) {
@@ -372,41 +361,42 @@ export async function relayRequest(
           effectiveProvider = reroutedProvider;
         }
       }
-      // Smart routing supplies its own fallback chain (the remaining scored
-      // candidates). Filter to existing providers and drop the primary so the
-      // request has single-attempt failover within the model-compatible pool.
-      fallbackNames = routingDecision.fallbackChain
+      precomputedFallbackNames = routingDecision.fallbackChain
         .filter((name) => allProviders[name] && name !== effectiveProvider.name);
-      console.log(`[smart-route] Fallback chain: ${fallbackNames.join(' → ') || 'none'}`);
+      console.log(`[smart-route] Fallback chain: ${precomputedFallbackNames.join(' → ') || 'none'}`);
     } catch (e) {
       console.error('[smart-route] Failed, falling back to traditional failover:', e);
       try {
-        const { getFallbackChain } = await import('../admin/admin-config');
-        fallbackNames = await getFallbackChain(
+        precomputedFallbackNames = await adminConfig.getFallbackChain(
           effectiveProvider.name,
           effectiveProvider.fallbackProviders || effectiveProvider.fallbackProvider
         );
       } catch {
-        // Fallback fallback is best effort
+        precomputedFallbackNames = [];
       }
     }
-  } else {
-    // Traditional mode: priority rule providerOrder first, then static fallback.
+  }
+
+  // Lazy fallback resolver: only consults priority-rule providerOrder / static fallback
+  // chain when primary is rate-limited or fails — avoiding KV reads on the >99% happy path.
+  const loadFallbackNames = async (): Promise<string[]> => {
+    if (precomputedFallbackNames !== null) {
+      return precomputedFallbackNames;
+    }
+    let resolved: string[] = [];
     try {
-      const { getPriorityRules } = await import('../admin/admin-config');
-      const { findMatchingPriorityRule } = await import('../admin/priority-rules-core');
-      const resolvedForRule = (await resolveModelAlias(body.model)).toLowerCase();
-      const priorityRule = findMatchingPriorityRule(await getPriorityRules(), resolvedForRule);
+      const rules = await adminConfig.getPriorityRules();
+      const priorityRule = findMatchingPriorityRule(rules, resolvedRequestedModel.toLowerCase());
       if (priorityRule && priorityRule.providerOrder.length > 1) {
         const currentIndex = priorityRule.providerOrder.indexOf(effectiveProvider.name);
         const remaining = currentIndex >= 0
           ? priorityRule.providerOrder.slice(currentIndex + 1)
           : priorityRule.providerOrder.filter((name) => name !== effectiveProvider.name);
         if (remaining.length > 0) {
-          const allProviders = await getAllProviders();
-          fallbackNames = remaining.filter((name) => allProviders[name]);
-          if (fallbackNames.length > 0) {
-            console.log(`[priority-fallback] Using providerOrder: ${fallbackNames.join(' → ')}`);
+          allProvidersCache = allProvidersCache ?? (await getAllProviders());
+          resolved = remaining.filter((name) => allProvidersCache![name]);
+          if (resolved.length > 0) {
+            console.log(`[priority-fallback] Using providerOrder: ${resolved.join(' → ')}`);
           }
         }
       }
@@ -415,21 +405,23 @@ export async function relayRequest(
       // to the provider's own configured chain below.
     }
 
-    if (fallbackNames.length === 0) {
-      const { getFallbackChain } = await import('../admin/admin-config');
-      fallbackNames = await getFallbackChain(
+    if (resolved.length === 0) {
+      resolved = await adminConfig.getFallbackChain(
         effectiveProvider.name,
         effectiveProvider.fallbackProviders || effectiveProvider.fallbackProvider
       );
     }
-  }
+    precomputedFallbackNames = resolved;
+    return resolved;
+  };
 
   let primaryResult: { result: RelayResult | null; lastError: Error | null } = { result: null, lastError: null };
 
-  // Pre-flight: check rate limiter (token bucket + circuit breaker)
+  // Pre-flight: check rate limiter (token bucket + circuit breaker) — consumes 1 token.
   const rateLimitCheck = checkRateLimit(effectiveProvider.name);
 
   if (!rateLimitCheck.allowed) {
+    const fallbackNames = await loadFallbackNames();
     // If no fallbacks are configured, fail immediately with 429
     if (fallbackNames.length === 0) {
       throw new RelayError(
@@ -447,9 +439,22 @@ export async function relayRequest(
       const pool = await getKeyPool(effectiveProvider);
       const maxRetries = Math.min(pool.keys.length, 3);
 
-      // Try primary provider with retries (with concurrency control)
+      // Try primary provider with retries (with concurrency control).
+      // Pass skipFirstRateLimit=true so attempt 0 does not double-consume a token.
       primaryResult = await withConcurrency(
-        () => tryProviderWithRetries(effectiveProvider, body, apiKey, maxRetries, apiType, smartRoutingConfigured, userAgent, rawBody, passthroughHeaders, clientSignal)
+        () => tryProviderWithRetries(
+          effectiveProvider,
+          body,
+          apiKey,
+          maxRetries,
+          apiType,
+          smartRoutingConfigured,
+          userAgent,
+          rawBody,
+          passthroughHeaders,
+          clientSignal,
+          true
+        )
       );
       if (primaryResult.result) {
         return primaryResult.result;
@@ -459,11 +464,13 @@ export async function relayRequest(
     }
   }
 
+  const fallbackNames = await loadFallbackNames();
   const errors: { provider: string; error: string }[] = [
     { provider: effectiveProvider.displayName, error: primaryResult.lastError?.message || 'unknown error' },
   ];
 
   const attemptedProviders = new Set<string>([effectiveProvider.name]);
+  const allProviders = fallbackNames.length > 0 ? (allProvidersCache ?? (await getAllProviders())) : {};
 
   for (const fbEntry of fallbackNames) {
     // Parse "provider:model" format — model is optional
@@ -471,7 +478,6 @@ export async function relayRequest(
     const fbName = colonIdx >= 0 ? fbEntry.slice(0, colonIdx) : fbEntry;
     const explicitModel = colonIdx >= 0 ? fbEntry.slice(colonIdx + 1) : null;
 
-    const allProviders = await getAllProviders();
     const fbProvider = allProviders[fbName];
     if (!fbProvider) {
       console.warn(`[fallback] Unknown provider: ${fbName}, skipping`);
@@ -548,70 +554,46 @@ async function tryProviderWithRetries(
   // Only supplied for the primary attempt; fallbacks may remap the model.
   rawBody?: string,
   passthroughHeaders?: Record<string, string>,
-  clientSignal?: AbortSignal
+  clientSignal?: AbortSignal,
+  skipFirstRateLimit = false
 ): Promise<{ result: RelayResult | null; lastError: Error | null }> {
   let currentKey = initialKey;
   let lastError: Error | null = null;
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    if (clientSignal?.aborted) {
-      throw new RelayError('Client disconnected.', 'client_closed_request', 499);
-    }
+  const isAnthropic = provider.headerFormat === 'anthropic';
 
-    // Exponential backoff between retries (skip on first attempt)
-    if (attempt > 0) {
-      await backoffSleep(attempt - 1);
-    }
+  // Resolve target model, alias, and upstream mapping once per provider (not per retry).
+  const targetModel = await resolveFallbackModel(body.model, provider.name);
+  const resolvedAlias = await resolveModelAlias(targetModel);
+  const resolvedModel = resolveUpstreamModel(resolvedAlias, provider);
 
-    // Re-check circuit breaker before each attempt
-    const retryCheck = await checkRateLimit(provider.name);
-    if (!retryCheck.allowed) {
-      lastError = new Error(retryCheck.reason || 'Rate limit exceeded');
-      continue;
-    }
+  const alreadyIncludesUsage =
+    typeof (body as ChatCompletionRequest).stream_options === 'object' &&
+    (body as ChatCompletionRequest).stream_options !== null &&
+    ((body as ChatCompletionRequest).stream_options as Record<string, unknown>).include_usage === true;
+  const injectStreamOptions = !!body.stream && !isAnthropic && !isCloudflareSync() && !alreadyIncludesUsage;
 
-    // Select an API key if needed
-    if (!currentKey) {
-      currentKey = await selectKey(provider);
-      if (!currentKey) {
-        lastError = new Error(`No API keys configured for provider: ${provider.displayName}`);
-        continue;
-      }
-    }
+  const rawPayload =
+    rawBody &&
+    isRawForwardEligible({
+      apiType,
+      isAnthropicProvider: isAnthropic,
+      modelChanged: resolvedModel !== body.model,
+      injectStreamOptions,
+    })
+      ? rawBody
+      : undefined;
 
-    const isAnthropic = provider.headerFormat === 'anthropic';
-
-    // Resolve target model and its alias for the current provider
-    const targetModel = await resolveFallbackModel(body.model, provider.name);
-    const resolvedAlias = await resolveModelAlias(targetModel);
-    // Map virtual model name to real upstream model ID (e.g. mimo-v2.6-pro-coding → mimo-v2.6-pro)
-    const resolvedModel = resolveUpstreamModel(resolvedAlias, provider);
-
-    // On Cloudflare, streaming usage is estimated from byte counts (see the
-    // byte-counting passthrough in the route handlers), so we skip injecting
-    // stream_options.include_usage. Off Cloudflare, if the client already sent
-    // stream_options.include_usage === true we also skip re-injecting it so the
-    // request stays byte-identical and eligible for raw forwarding (saving
-    // Active CPU and heap memory on Vercel Fluid Compute & VPS).
-    const alreadyIncludesUsage =
-      typeof (body as ChatCompletionRequest).stream_options === 'object' &&
-      (body as ChatCompletionRequest).stream_options !== null &&
-      ((body as ChatCompletionRequest).stream_options as Record<string, unknown>).include_usage === true;
-    const injectStreamOptions = !!body.stream && !isAnthropic && !isCloudflareSync() && !alreadyIncludesUsage;
-
-    // Transform request body if needed (use resolved model name)
-    // For Responses API: pass body directly (no Anthropic transform — Responses API is OpenAI-only)
-    // For Chat API: inject stream_options and optionally transform to Anthropic format
-    let requestBody: Record<string, unknown>;
+  // Build transformed request body only when rawPayload cannot be forwarded directly.
+  let requestBody: Record<string, unknown> = body as unknown as Record<string, unknown>;
+  if (!rawPayload) {
     if (apiType === 'responses') {
       requestBody = { ...body, model: resolvedModel };
     } else if (apiType === 'anthropicMessages') {
-      if (provider.headerFormat === 'anthropic') {
+      if (isAnthropic) {
         requestBody = { ...body, model: resolvedModel };
       } else {
-        const { transformAnthropicToOpenAI } = await import('./transform');
         requestBody = transformAnthropicToOpenAI({ ...body, model: resolvedModel });
-        // Inject stream_options for OpenAI streaming so usage arrives in the final chunk
         if (body.stream) {
           const existingOpts = typeof requestBody.stream_options === 'object' && requestBody.stream_options !== null ? requestBody.stream_options : {};
           requestBody.stream_options = { include_usage: true, ...existingOpts };
@@ -625,29 +607,45 @@ async function tryProviderWithRetries(
       }
       requestBody = isAnthropic ? transformToAnthropic(bodyWithResolvedModel as ChatCompletionRequest) : bodyWithResolvedModel;
     }
+  }
 
-    // Raw-forward eligibility: only forward the original request text when the
-    // outgoing body is provably semantically identical to it (see
-    // isRawForwardEligible). Otherwise re-serialize requestBody.
-    const rawPayload =
-      rawBody &&
-      isRawForwardEligible({
-        apiType,
-        isAnthropicProvider: isAnthropic,
-        modelChanged: resolvedModel !== body.model,
-        injectStreamOptions,
-      })
-        ? rawBody
-        : undefined;
+  let url: string;
+  try {
+    url = apiType === 'responses' ? getUpstreamResponsesUrl(provider) : getUpstreamUrl(provider);
+  } catch (error) {
+    return { result: null, lastError: error instanceof Error ? error : new Error(String(error)) };
+  }
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    if (clientSignal?.aborted) {
+      throw new RelayError('Client disconnected.', 'client_closed_request', 499);
+    }
+
+    // Exponential backoff between retries (skip on first attempt)
+    if (attempt > 0) {
+      await backoffSleep(attempt - 1);
+    }
+
+    // Re-check circuit breaker / token bucket before retries (and fallback attempt 0);
+    // primary attempt 0 already consumed its token in relayRequest pre-flight.
+    if (!(attempt === 0 && skipFirstRateLimit)) {
+      const retryCheck = checkRateLimit(provider.name);
+      if (!retryCheck.allowed) {
+        lastError = new Error(retryCheck.reason || 'Rate limit exceeded');
+        continue;
+      }
+    }
+
+    // Select an API key if needed
+    if (!currentKey) {
+      currentKey = await selectKey(provider);
+      if (!currentKey) {
+        lastError = new Error(`No API keys configured for provider: ${provider.displayName}`);
+        continue;
+      }
+    }
 
     const startTime = Date.now();
-    let url: string;
-    try {
-      url = apiType === 'responses' ? getUpstreamResponsesUrl(provider) : getUpstreamUrl(provider);
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      break;
-    }
     try {
       const { response: upstreamResponse, abortUpstream } = await fetchUpstreamWithUserAgentCandidates({
         provider,
@@ -667,9 +665,9 @@ async function tryProviderWithRetries(
       if (upstreamResponse.status === 429) {
         await cancelResponseBody(upstreamResponse);
         abortUpstream();
-        await record429(provider.name);
-        await markCooldown(currentKey);
-        await recordError(provider.name, currentKey.hash, 429, 'Rate limited by upstream');
+        record429(provider.name);
+        markCooldown(currentKey);
+        recordError(provider.name, currentKey.hash, 429, 'Rate limited by upstream');
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 429);
         lastError = new Error('Rate limited by upstream');
         const nextKey = await selectKey(provider);
@@ -684,8 +682,8 @@ async function tryProviderWithRetries(
       if (upstreamResponse.status === 401 || upstreamResponse.status === 403) {
         await cancelResponseBody(upstreamResponse);
         abortUpstream();
-        await markCooldown(currentKey);
-        await recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Auth failed — key invalid or expired');
+        markCooldown(currentKey);
+        recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Auth failed — key invalid or expired');
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, upstreamResponse.status);
         lastError = new Error('Auth failed — key invalid or expired');
         const nextKey = await selectKey(provider);
@@ -700,8 +698,8 @@ async function tryProviderWithRetries(
       if (upstreamResponse.status >= 500) {
         await cancelResponseBody(upstreamResponse);
         abortUpstream();
-        await markCooldown(currentKey);
-        await recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Upstream server error');
+        markCooldown(currentKey);
+        recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Upstream server error');
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, upstreamResponse.status);
         lastError = new Error(`Upstream server error (HTTP ${upstreamResponse.status})`);
         const nextKey = await selectKey(provider);
@@ -713,7 +711,7 @@ async function tryProviderWithRetries(
       }
 
       // Success → record in rate limiter
-      await recordSuccess(provider.name);
+      recordSuccess(provider.name);
 
       if (smartRoutingConfigured) {
         recordProviderResult(provider.name, true, latencyMs, upstreamResponse.status);
@@ -732,7 +730,7 @@ async function tryProviderWithRetries(
       if (error instanceof UpstreamTimeoutError) {
         if (currentKey) {
           markCooldown(currentKey);
-          await recordError(provider.name, currentKey.hash, 504, `Upstream timeout after ${error.timeoutMs}ms`);
+          recordError(provider.name, currentKey.hash, 504, `Upstream timeout after ${error.timeoutMs}ms`);
         }
         // When RELAY_FALLBACK_ON_TIMEOUT=true (useful with short custom TTFB
         // timeouts on 300s Vercel Fluid Compute / VPS / 90s CF), fall through
@@ -748,7 +746,7 @@ async function tryProviderWithRetries(
         );
       }
       if (currentKey) {
-        await markCooldown(currentKey);
+        markCooldown(currentKey);
         const nextKey = await selectKey(provider);
         if (nextKey && nextKey.hash !== currentKey.hash) {
           currentKey = nextKey;

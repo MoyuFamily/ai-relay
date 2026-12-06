@@ -53,12 +53,21 @@ function getMaxQueue(): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : getDefaultMaxQueue();
 }
 
-let inFlight = 0;
-const queue: Array<{
+interface ConcurrencyQueueEntry {
   resolve: () => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
-}> = [];
+}
+
+interface SharedConcurrencyState {
+  inFlight: number;
+  queue: ConcurrencyQueueEntry[];
+}
+
+const sharedConcurrency: SharedConcurrencyState = ((globalThis as any).__aiRelayConcurrencyState ??= {
+  inFlight: 0,
+  queue: [],
+});
 
 /**
  * Acquire a concurrency slot. Resolves when a slot is available.
@@ -68,32 +77,30 @@ export function acquireSlot(timeoutMs = 30_000): Promise<void> {
   const maxConcurrent = getMaxConcurrent();
   const maxQueue = getMaxQueue();
 
+  if (sharedConcurrency.inFlight < maxConcurrent) {
+    sharedConcurrency.inFlight++;
+    return Promise.resolve();
+  }
+
+  if (sharedConcurrency.queue.length >= maxQueue) {
+    return Promise.reject(new Error('Concurrency queue full'));
+  }
+
   return new Promise((resolve, reject) => {
-    if (inFlight < maxConcurrent) {
-      inFlight++;
-      resolve();
-      return;
-    }
-
-    if (queue.length >= maxQueue) {
-      reject(new Error('Concurrency queue full'));
-      return;
-    }
-
     const timer = setTimeout(() => {
-      const idx = queue.findIndex((e) => e.resolve === wrappedResolve);
-      if (idx !== -1) queue.splice(idx, 1);
+      const idx = sharedConcurrency.queue.findIndex((e) => e.resolve === wrappedResolve);
+      if (idx !== -1) sharedConcurrency.queue.splice(idx, 1);
       reject(new Error('Concurrency slot timeout'));
     }, timeoutMs);
 
     // Wrap resolve to also clear the timer and increment inFlight
     const wrappedResolve = () => {
       clearTimeout(timer);
-      inFlight++;
+      sharedConcurrency.inFlight++;
       resolve();
     };
 
-    queue.push({ resolve: wrappedResolve, reject, timer });
+    sharedConcurrency.queue.push({ resolve: wrappedResolve, reject, timer });
   });
 }
 
@@ -101,9 +108,9 @@ export function acquireSlot(timeoutMs = 30_000): Promise<void> {
  * Release a concurrency slot. Resumes the next queued request.
  */
 export function releaseSlot(): void {
-  inFlight = Math.max(0, inFlight - 1);
-  if (queue.length > 0 && inFlight < getMaxConcurrent()) {
-    const next = queue.shift()!;
+  sharedConcurrency.inFlight = Math.max(0, sharedConcurrency.inFlight - 1);
+  if (sharedConcurrency.queue.length > 0 && sharedConcurrency.inFlight < getMaxConcurrent()) {
+    const next = sharedConcurrency.queue.shift()!;
     next.resolve();
   }
 }
@@ -133,8 +140,8 @@ export function getConcurrencyStats(): {
   maxQueue: number;
 } {
   return {
-    inFlight,
-    queued: queue.length,
+    inFlight: sharedConcurrency.inFlight,
+    queued: sharedConcurrency.queue.length,
     maxConcurrent: getMaxConcurrent(),
     maxQueue: getMaxQueue(),
   };

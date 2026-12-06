@@ -37,7 +37,10 @@ interface CacheEntry<T> { data: T; expiresAt: number }
 
 const CACHE_TTL_MS = 60_000;
 const HISTORY_TTL_SECONDS = 7 * 24 * 60 * 60;
-const cache = new Map<string, CacheEntry<unknown>>();
+const DEFAULT_HISTORY_LIMIT = 336;
+// Share health cache across Next.js / OpenNext route bundles via globalThis
+// so /api/cron/probe invalidates /api/admin/provider-health immediately.
+const cache: Map<string, CacheEntry<unknown>> = ((globalThis as any).__aiRelayHealthCache ??= new Map<string, CacheEntry<unknown>>());
 
 function getCached<T>(key: string): T | null {
   const entry = cache.get(key);
@@ -111,35 +114,82 @@ export async function recordHealthProbeResult(input: ProbeResultInput): Promise<
     const logKey = healthKeys.log(input.providerId, checkedAt);
     await withTimeout(Promise.all([
       kv.set(healthKeys.last(input.providerId), record),
-      kv.set(healthKeys.consecutive(input.providerId), nextState.failures),
-      kv.set(logKey, { ...record, checkedAt }),
-      kv.expire(logKey, HISTORY_TTL_SECONDS),
+      kv.set(logKey, { ...record, checkedAt }, { ex: HISTORY_TTL_SECONDS }),
     ]), 2000, null, 'health:write');
   }
   clearHealthCache();
   return record;
 }
 
-export async function getProviderHealthSnapshot(providerIds: string[] = []): Promise<{ timestamp: string; providers: Array<ProviderHealthRecord & { history: ProviderHealthHistoryRecord[] }> }> {
-  const cacheKey = `snapshot:${providerIds.join(',')}`;
-  const cached = getCached<{ timestamp: string; providers: Array<ProviderHealthRecord & { history: ProviderHealthHistoryRecord[] }> }>(cacheKey);
-  if (cached) return cached;
+export async function getProviderHealthSnapshot(
+  providerIds: string[] = [],
+  options: { forceRefresh?: boolean; historyLimit?: number } = {}
+): Promise<{ timestamp: string; providers: Array<ProviderHealthRecord & { history: ProviderHealthHistoryRecord[] }> }> {
+  const historyLimit = Math.max(1, Math.min(DEFAULT_HISTORY_LIMIT, options.historyLimit ?? DEFAULT_HISTORY_LIMIT));
+  const cacheKey = `snapshot:${historyLimit}:${providerIds.join(',')}`;
+  if (!options.forceRefresh) {
+    const cached = getCached<{ timestamp: string; providers: Array<ProviderHealthRecord & { history: ProviderHealthHistoryRecord[] }> }>(cacheKey);
+    if (cached) return cached;
+  }
 
   const kv = await getKV();
   if (!kv) return { timestamp: new Date().toISOString(), providers: [] };
 
   const ids = providerIds.length > 0 ? providerIds : [];
+  if (ids.length === 0) {
+    const empty = { timestamp: new Date().toISOString(), providers: [] };
+    setCached(cacheKey, empty);
+    return empty;
+  }
+
+  // Batch all `last` status keys in a single mget and run history scans in parallel
+  const lastKeys = ids.map((id) => healthKeys.last(id));
+  const [rawLastValues, rawScans] = await Promise.all([
+    typeof kv.mget === 'function'
+      ? withTimeout(kv.mget(lastKeys), 1500, [] as unknown[], 'health:snapshot:last:mget')
+      : Promise.all(lastKeys.map((k) => withTimeout(kv.get(k), 1000, null, 'health:snapshot:last'))),
+    Promise.all(
+      ids.map((id) =>
+        withTimeout(
+          kv.scan(0, { match: `relay:health:log:${id}:*`, count: 200 }),
+          1000,
+          [0, []] as [number, string[]],
+          'health:snapshot:scan'
+        )
+      )
+    ),
+  ]);
+
+  // Flatten top-N history keys per provider into one batched mget
+  const perProviderKeySlices: string[][] = [];
+  const allHistoryKeys: string[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const rawScan = rawScans[i];
+    const scanKeys = Array.isArray(rawScan?.[1]) ? (rawScan[1] as string[]) : [];
+    const sliced = scanKeys.sort().reverse().slice(0, historyLimit);
+    perProviderKeySlices.push(sliced);
+    for (const k of sliced) allHistoryKeys.push(k);
+  }
+
+  const allHistoryValues =
+    allHistoryKeys.length > 0
+      ? await withTimeout(kv.mget(allHistoryKeys), 1500, [] as unknown[], 'health:snapshot:mget')
+      : [];
+
   const providers: Array<ProviderHealthRecord & { history: ProviderHealthHistoryRecord[] }> = [];
-  for (const id of ids) {
-    const last = parseRecord(await withTimeout(kv.get(healthKeys.last(id)), 1000, null, 'health:snapshot:last'));
-    const rawScan = await withTimeout(kv.scan(0, { match: `relay:health:log:${id}:*`, count: 200 }), 1000, [0, []] as [number, string[]], 'health:snapshot:scan');
-    const scanKeys = Array.isArray(rawScan?.[1]) ? rawScan[1] as string[] : [];
-    const keys = scanKeys.sort().reverse().slice(0, 336);
-    const values = keys.length ? await withTimeout(kv.mget(keys), 1500, [], 'health:snapshot:mget') : [];
-    const history = values
+  let offset = 0;
+  for (let i = 0; i < ids.length; i++) {
+    const keySlice = perProviderKeySlices[i];
+    const sliceValues = allHistoryValues.slice(offset, offset + keySlice.length);
+    offset += keySlice.length;
+
+    const last = parseRecord(rawLastValues[i]);
+    if (!last) continue;
+
+    const history = sliceValues
       .map((v: unknown) => parseRecord(v) as ProviderHealthHistoryRecord | null)
       .filter((v: ProviderHealthHistoryRecord | null): v is ProviderHealthHistoryRecord => Boolean(v));
-    if (last) providers.push({ ...last, history });
+    providers.push({ ...last, history });
   }
 
   const result = { timestamp: new Date().toISOString(), providers };

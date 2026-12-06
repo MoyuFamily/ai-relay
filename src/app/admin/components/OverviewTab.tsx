@@ -1,7 +1,9 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import TokenTrendChart from './TokenTrendChart';
+import { useState, useEffect, memo } from 'react';
+import dynamic from 'next/dynamic';
+
+const TokenTrendChart = dynamic(() => import('./TokenTrendChart'), { ssr: false });
 
 interface ProviderInfo {
   name: string;
@@ -88,7 +90,7 @@ const ERROR_CODE_EXPLANATIONS: Record<'zh' | 'en', Record<string, string>> = {
   }
 };
 
-export default function OverviewTab({
+function OverviewTab({
   data,
   apiKey,
   lang,
@@ -105,12 +107,13 @@ export default function OverviewTab({
   const [monthlyInput, setMonthlyInput] = useState('');
   const [selectedModels, setSelectedModels] = useState<Record<string, string>>({});
 
+  const currentDaily = data.quota.isOverride ? (data.config.customDailyLimit ?? 0) : (data.config.dailyLimit ?? 0);
+  const currentMonthly = data.quota.isOverride ? (data.config.customMonthlyLimit ?? 0) : (data.config.monthlyLimit ?? 0);
+
   useEffect(() => {
-    const currentDaily = data.quota.isOverride ? (data.config.customDailyLimit ?? 0) : (data.config.dailyLimit ?? 0);
-    const currentMonthly = data.quota.isOverride ? (data.config.customMonthlyLimit ?? 0) : (data.config.monthlyLimit ?? 0);
     setDailyInput(currentDaily ? String(currentDaily) : '');
     setMonthlyInput(currentMonthly ? String(currentMonthly) : '');
-  }, [data]);
+  }, [currentDaily, currentMonthly]);
 
   const fmtNum = (n: number) => n.toLocaleString();
   const fmtTokens = (n: number) => {
@@ -505,3 +508,5 @@ export default function OverviewTab({
     </div>
   );
 }
+
+export default memo(OverviewTab);

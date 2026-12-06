@@ -302,25 +302,67 @@ export class PostgresKVAdapter {
   }
 
   pipeline() {
-    const commands: Array<() => Promise<any>> = [];
+    type QueuedCommand = { op: string; args: any[]; run: () => Promise<any> };
+    const commands: QueuedCommand[] = [];
     const self = this;
+    const BATCHABLE_READS = new Set(['get', 'hgetall', 'smembers']);
+
     const proxy: any = new Proxy(
       {},
       {
         get(_target, prop) {
           if (prop === 'exec') {
             return async () => {
-              const results: any[] = [];
-              for (const cmd of commands) {
-                results.push(await cmd());
+              if (commands.length === 0) return [];
+              const results: any[] = new Array(commands.length);
+              let i = 0;
+
+              while (i < commands.length) {
+                // Coalesce consecutive pure read commands (get/hgetall/smembers)
+                // into a single SQL SELECT ... WHERE key = ANY($1) round-trip.
+                if (BATCHABLE_READS.has(commands[i].op)) {
+                  const start = i;
+                  const uniqueKeys: string[] = [];
+                  const seen = new Set<string>();
+                  while (i < commands.length && BATCHABLE_READS.has(commands[i].op)) {
+                    const key = String(commands[i].args[0]);
+                    if (!seen.has(key)) {
+                      seen.add(key);
+                      uniqueKeys.push(key);
+                    }
+                    i++;
+                  }
+
+                  const values = await self.mget(uniqueKeys);
+                  const byKey = new Map<string, any>();
+                  for (let k = 0; k < uniqueKeys.length; k++) {
+                    byKey.set(uniqueKeys[k], values[k]);
+                  }
+
+                  for (let j = start; j < i; j++) {
+                    const cmd = commands[j];
+                    const raw = byKey.get(String(cmd.args[0])) ?? null;
+                    if (cmd.op === 'hgetall') {
+                      results[j] = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+                    } else if (cmd.op === 'smembers') {
+                      results[j] = Array.isArray(raw) ? raw.map(String) : [];
+                    } else {
+                      results[j] = raw;
+                    }
+                  }
+                } else {
+                  results[i] = await commands[i].run();
+                  i++;
+                }
               }
+
               return results;
             };
           }
           const method = (self as any)[prop];
           if (typeof method === 'function') {
             return (...args: any[]) => {
-              commands.push(() => method.apply(self, args));
+              commands.push({ op: String(prop), args, run: () => method.apply(self, args) });
               return proxy;
             };
           }

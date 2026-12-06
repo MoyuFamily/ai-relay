@@ -1,6 +1,6 @@
 export { validateAuth, getRelayApiKeys, requireAuth, generateTempKey, validateTempKey, constantTimeEqual, constantTimeIncludes } from './auth';
 export { relayRequest, isRawForwardEligible, getDefaultUpstreamTimeoutMs } from './relay';
-export { selectKey, markCooldown, hashKey, getKeyPoolStats, initAllKeyPools, updateMemoryKeyPool } from './key-pool';
+export { selectKey, markCooldown, hashKey, getKeyPool, getKeyPoolStats, initAllKeyPools, updateMemoryKeyPool } from './key-pool';
 export { transformToAnthropic, buildHeaders } from './transform';
 export {
   checkRateLimit,

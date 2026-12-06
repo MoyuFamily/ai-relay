@@ -8,7 +8,7 @@
 import { NextRequest } from 'next/server';
 import { getAllProviders, resolveModelAlias } from '@/lib/providers';
 import { getModelAliasConfig } from '@/lib/admin/admin-config';
-import { getKeyPoolStats, initAllKeyPools, validateAuth } from '@/lib/relay';
+import { getKeyPool, getKeyPoolStats, validateAuth } from '@/lib/relay';
 import type { ModelInfo } from '@/lib/providers/types';
 
 export const runtime = 'nodejs';
@@ -19,31 +19,28 @@ const RELAY_CREATED = Math.floor(Date.now() / 1000);
  * Find a specific model by ID (or alias-resolved ID) across all providers.
  */
 async function findModel(modelId: string): Promise<(ModelInfo & { owned_by: string; configured: boolean }) | null> {
-  const aliasConfig = await getModelAliasConfig();
+  const [aliasConfig, resolvedId, allProviders] = await Promise.all([
+    getModelAliasConfig(),
+    resolveModelAlias(modelId),
+    getAllProviders(),
+  ]);
   const hiddenModels = new Set(aliasConfig.hidden);
-  if (hiddenModels.has(modelId)) {
+  if (hiddenModels.has(modelId) || hiddenModels.has(resolvedId)) {
     return null;
   }
-
-  const resolvedId = await resolveModelAlias(modelId);
-  if (hiddenModels.has(resolvedId)) {
-    return null;
-  }
-
-  const allProviders = await getAllProviders();
-  await initAllKeyPools(allProviders);
-  const poolStats = getKeyPoolStats();
 
   for (const targetId of modelId === resolvedId ? [modelId] : [modelId, resolvedId]) {
     for (const [providerId, config] of Object.entries(allProviders)) {
-      const configured = config.envKeyField
-        ? (!!process.env[config.envKeyField] || (poolStats[providerId]?.total > 0))
-        : (poolStats[providerId]?.total > 0);
-      const hasKeys = (poolStats[providerId]?.available || 0) > 0;
-
       if (config.models) {
         const found = config.models.find((m) => m.id === targetId);
         if (found) {
+          // Only initialize the key pool for the single matching provider (avoid 16+ KV reads).
+          await getKeyPool(config);
+          const poolStats = getKeyPoolStats();
+          const configured = config.envKeyField
+            ? (!!process.env[config.envKeyField] || (poolStats[providerId]?.total > 0))
+            : (poolStats[providerId]?.total > 0);
+          const hasKeys = (poolStats[providerId]?.available || 0) > 0;
           return {
             ...found,
             id: modelId,

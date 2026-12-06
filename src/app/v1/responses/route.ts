@@ -13,7 +13,7 @@ import { NextRequest } from 'next/server';
 import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader } from '@/lib/relay';
 import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
 import { RelayError } from '@/lib/errors';
-import { createUsageEvent, getBatchRecorder } from '@/lib/usage';
+import { createUsageEvent, getBatchRecorder, type UsageStorage } from '@/lib/usage';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
@@ -113,10 +113,11 @@ function wrapStreamWithUsageTracking(
   providerName: string,
   model: string,
   startTime: number,
-  requestPromptTokens: number,
+  getRequestPromptTokens: () => number,
   traceId: string,
   abortUpstream?: () => void,
-  afterStream?: AfterStreamHook
+  afterStream?: AfterStreamHook,
+  usageStorage?: UsageStorage
 ): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
@@ -140,7 +141,7 @@ function wrapStreamWithUsageTracking(
       latencyMs,
       isStream: true,
     });
-    await batchRecorder.record(event);
+    await batchRecorder.record(event, usageStorage);
     await recordRequestLog({
       traceId,
       timestamp: new Date().toISOString(),
@@ -196,21 +197,20 @@ function wrapStreamWithUsageTracking(
         const finalize = async () => {
           try {
             if (lastUsage) {
-              const prompt = lastUsage.prompt_tokens ?? lastUsage.input_tokens ?? requestPromptTokens;
+              const prompt = lastUsage.prompt_tokens ?? lastUsage.input_tokens ?? getRequestPromptTokens();
               const completion = lastUsage.completion_tokens ?? lastUsage.output_tokens ?? 0;
               await recordUsage(prompt, completion);
             } else if (accumulatedContentChars > 0) {
-              await recordUsage(requestPromptTokens, estimateTokensFromChars(accumulatedContentChars));
+              await recordUsage(getRequestPromptTokens(), estimateTokensFromChars(accumulatedContentChars));
             }
           } catch (e) {
             console.error('[Usage] streaming recordUsage failed:', e);
           }
         };
-        if (onVercel && afterStream) {
+        if (afterStream) {
           afterStream.schedule(finalize);
         } else {
-          await finalize();
-          afterStream?.complete();
+          runAfterResponse(finalize);
         }
         controller.close();
         return;
@@ -279,7 +279,7 @@ export async function POST(request: NextRequest) {
   const routeStartTime = Date.now();
   let requestedModel: string | undefined;
 
-  // 1. Validate authentication
+  // 1. Validate authentication first so unauthenticated 401s never touch storage or buffer body
   if (!(await validateAuth(request))) {
     return new Response(
       JSON.stringify({
@@ -308,19 +308,24 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const usageStorage = await createUsageStorage();
-  batchRecorder.setStorage(usageStorage as any);
-
-  // 2. Parse request body
-  // Keep the original request text across ALL platforms so the relay can forward
-  // it byte-for-byte to the upstream when the body is unchanged, skipping a
-  // costly JSON.stringify of large contexts (saves CF 10ms CPU and Vercel
-  // Fluid Compute Active CPU / memory).
+  // 2. Initialize usage storage in parallel with reading request body
   const onCloudflare = isCloudflareSync();
+  const [usageStorage, rawBodyResult] = await Promise.all([
+    createUsageStorage(),
+    request.text().then(
+      (text) => ({ ok: true as const, text }),
+      () => ({ ok: false as const, text: '' })
+    ),
+  ]);
+  if (!onCloudflare) {
+    batchRecorder.setStorage(usageStorage as any);
+  }
+
   let body;
   let rawBody: string | undefined;
   try {
-    rawBody = await request.text();
+    if (!rawBodyResult.ok) throw new Error('Failed to read body');
+    rawBody = rawBodyResult.text;
     body = JSON.parse(rawBody);
     requestedModel = body?.model;
   } catch {
@@ -417,8 +422,14 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Pre-estimate prompt tokens for fallback
-  const estimatedPromptTokens = estimatePromptTokens(body);
+  // Lazily estimate prompt tokens only if fallback estimation is needed
+  let cachedPromptTokens: number | null = null;
+  const getEstimatedPromptTokens = (): number => {
+    if (cachedPromptTokens === null) {
+      cachedPromptTokens = estimatePromptTokens(body);
+    }
+    return cachedPromptTokens;
+  };
 
   // 4. Relay the request
   try {
@@ -448,6 +459,7 @@ export async function POST(request: NextRequest) {
           (totalBytes) => {
             // Schedule usage recording in the background so slow D1/log writes
             // don't delay the client's stream close. See runAfterResponse.
+            const promptTokens = getEstimatedPromptTokens();
             const completionTokens = estimateCompletionTokensFromStreamBytes(totalBytes);
             const recordLatencyMs = Date.now() - startTime;
             const event = createUsageEvent({
@@ -455,13 +467,13 @@ export async function POST(request: NextRequest) {
               model: body.model,
               apiKeyHash: apiKey.hash,
               statusCode: 200,
-              promptTokens: estimatedPromptTokens,
+              promptTokens,
               completionTokens,
               latencyMs: recordLatencyMs,
               isStream: true,
             });
             runAfterResponse(async () => {
-              await batchRecorder.record(event);
+              await batchRecorder.record(event, usageStorage);
               await recordRequestLog({
                 traceId,
                 timestamp: new Date().toISOString(),
@@ -471,9 +483,9 @@ export async function POST(request: NextRequest) {
                 status: 'success',
                 httpStatus: 200,
                 latencyMs: recordLatencyMs,
-                promptTokens: estimatedPromptTokens,
+                promptTokens,
                 completionTokens,
-                totalTokens: estimatedPromptTokens + completionTokens,
+                totalTokens: promptTokens + completionTokens,
                 isStream: true,
               });
             });
@@ -500,10 +512,11 @@ export async function POST(request: NextRequest) {
         provider.name,
         body.model,
         startTime,
-        estimatedPromptTokens,
+        getEstimatedPromptTokens,
         traceId,
         abortUpstream,
-        afterStream
+        afterStream,
+        usageStorage
       );
       return new Response(wrappedBody, {
         status: response.status,
@@ -530,7 +543,7 @@ export async function POST(request: NextRequest) {
           if (!data.usage) {
             const outputText = extractOutputText(data);
             const estimatedCompletion = outputText ? estimateTokens(outputText) : estimateTokens(responseBody);
-            promptTokens = estimatedPromptTokens;
+            promptTokens = getEstimatedPromptTokens();
             completionTokens = estimatedCompletion;
             console.log(`[Usage] responses non-stream fallback estimation: prompt=${promptTokens}, completion=${completionTokens}, model=${body.model}`);
           }
@@ -545,23 +558,26 @@ export async function POST(request: NextRequest) {
             latencyMs,
             isStream: false,
           });
-          await batchRecorder.record(event);
-          if (process.env.VERCEL || process.env.VERCEL_ENV) {
-            runAfterResponse(() => batchRecorder.flushForServerlessAfter());
-          }
-          await recordRequestLog({
-            traceId,
-            timestamp: new Date().toISOString(),
-            apiKeyHash: apiKey.hash,
-            model: body.model,
-            provider: provider.name,
-            status: 'success',
-            httpStatus: response.status,
-            latencyMs,
-            promptTokens,
-            completionTokens,
-            totalTokens: promptTokens + completionTokens,
-            isStream: false,
+          const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+          runAfterResponse(async () => {
+            await batchRecorder.record(event, usageStorage);
+            if (onVercel) {
+              await batchRecorder.flushForServerlessAfter();
+            }
+            await recordRequestLog({
+              traceId,
+              timestamp: new Date().toISOString(),
+              apiKeyHash: apiKey.hash,
+              model: body.model,
+              provider: provider.name,
+              status: 'success',
+              httpStatus: response.status,
+              latencyMs,
+              promptTokens,
+              completionTokens,
+              totalTokens: promptTokens + completionTokens,
+              isStream: false,
+            });
           });
         } catch (e) {
           console.error('[Usage] responses non-stream track failed:', e);

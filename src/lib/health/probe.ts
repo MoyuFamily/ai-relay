@@ -8,6 +8,7 @@ import type { ProviderConfig } from '@/lib/providers';
 import { getKeyPool } from '@/lib/relay/key-pool';
 import { buildHeaders } from '@/lib/relay/transform';
 import { recordHealthProbeResult, type ProviderHealthRecord } from '@/lib/health/storage';
+import { isCloudflareSync } from '@/lib/cf-env';
 
 export interface ProviderProbeResult {
   ok: boolean;
@@ -63,22 +64,30 @@ export async function probeAllProviders(
   timestamp = new Date().toISOString()
 ): Promise<{ timestamp: string; providers: ProviderHealthRecord[] }> {
   const providers = await getAllProviders(forceRefresh);
-  const results: ProviderHealthRecord[] = [];
+  const entries = Object.entries(providers);
+  const results: ProviderHealthRecord[] = new Array(entries.length);
+  // Bounded concurrency: cap at 4 on Cloudflare Workers (6-socket limit) and 5 elsewhere.
+  const concurrency = Math.min(entries.length, isCloudflareSync() ? 4 : 5);
+  let nextIndex = 0;
 
-  for (const [id, provider] of Object.entries(providers)) {
-    const probe = await probeProvider(provider);
-    const record = await recordHealthProbeResult({
-      providerId: id,
-      providerName: provider.displayName,
-      ok: probe.ok,
-      statusCode: probe.statusCode,
-      responseTimeMs: probe.responseTimeMs,
-      checkedAt: timestamp,
-      error: probe.error,
-      skipped: probe.skipped,
-    });
-    results.push(record);
+  async function worker() {
+    while (nextIndex < entries.length) {
+      const idx = nextIndex++;
+      const [id, provider] = entries[idx];
+      const probe = await probeProvider(provider);
+      results[idx] = await recordHealthProbeResult({
+        providerId: id,
+        providerName: provider.displayName,
+        ok: probe.ok,
+        statusCode: probe.statusCode,
+        responseTimeMs: probe.responseTimeMs,
+        checkedAt: timestamp,
+        error: probe.error,
+        skipped: probe.skipped,
+      });
+    }
   }
 
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
   return { timestamp, providers: results };
 }

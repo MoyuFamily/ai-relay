@@ -416,7 +416,7 @@ export default function Homepage({ providers }: { providers: HomepageProvider[] 
     const handleScroll = () => {
       setIsScrolled(window.scrollY > 12);
     };
-    window.addEventListener('scroll', handleScroll);
+    window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 

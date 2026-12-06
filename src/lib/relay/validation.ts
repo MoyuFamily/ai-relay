@@ -2,8 +2,8 @@ import { getCachedRuntimeSettingsSync } from '../admin/runtime-settings';
 
 const MAX_INLINE_IMAGE_BYTES = 1024 * 1024; // 1MB
 
-function checkBase64Bytes(base64Data: string): { valid: boolean; error?: string } {
-  const approximateBytes = Math.ceil((base64Data.length * 3) / 4);
+function checkBase64Length(base64Length: number): { valid: boolean; error?: string } {
+  const approximateBytes = Math.ceil((base64Length * 3) / 4);
   if (approximateBytes > MAX_INLINE_IMAGE_BYTES) {
     const sizeInMB = (approximateBytes / (1024 * 1024)).toFixed(2);
     return {
@@ -14,11 +14,16 @@ function checkBase64Bytes(base64Data: string): { valid: boolean; error?: string 
   return { valid: true };
 }
 
+function checkBase64Bytes(base64Data: string): { valid: boolean; error?: string } {
+  return checkBase64Length(base64Data.length);
+}
+
 function checkDataUrl(url: string): { valid: boolean; error?: string } {
   if (!url.startsWith('data:')) return { valid: true };
   const commaIdx = url.indexOf(',');
   if (commaIdx === -1) return { valid: true };
-  return checkBase64Bytes(url.slice(commaIdx + 1));
+  // Compute length directly instead of slicing multi-MB base64 strings.
+  return checkBase64Length(url.length - (commaIdx + 1));
 }
 
 /**

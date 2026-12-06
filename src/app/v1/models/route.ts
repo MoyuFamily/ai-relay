@@ -76,8 +76,10 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  const allModels = await getAllModels();
-  const aliasConfig = await getModelAliasConfig();
+  const [allModels, aliasConfig] = await Promise.all([
+    getAllModels(),
+    getModelAliasConfig(),
+  ]);
   const hiddenModels = new Set(aliasConfig.hidden);
   const visibleModels = allModels.filter((model) => !hiddenModels.has(model.id));
 

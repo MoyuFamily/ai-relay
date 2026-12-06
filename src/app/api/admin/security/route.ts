@@ -30,10 +30,9 @@ export async function GET(request: NextRequest) {
   await initAllKeyPools(allProviders, forceRefresh);
   const providerStats = getKeyPoolStats();
 
-  const [globalUsage, keyErrors, errorStats] = await Promise.all([
+  const [globalUsage, keyErrors] = await Promise.all([
     usageStorage.getGlobalUsage(),
     usageStorage.getKeyErrors(),
-    usageStorage.getErrorStats(),
   ]);
 
   // Build per-key health info

@@ -13,6 +13,7 @@
 
 import type { UsageStorage, UsageEvent } from '../sdk';
 import { getUsageSamplingInfo, shouldSample } from './kv-storage';
+import { isCloudflareSync } from '@/lib/cf-env';
 
 const MAX_BATCH_SIZE = 100;
 const FLUSH_INTERVAL_MS = 60_000;
@@ -52,15 +53,28 @@ export class BatchUsageRecorder {
    * strategy is unreliable on Workers because the runtime suspends
    * immediately after the response is sent).
    */
-  async record(event: UsageEvent): Promise<void> {
+  async record(event: UsageEvent, storageOverride?: UsageStorage): Promise<void> {
     if (this.destroyed) return;
 
-    // Cloudflare D1 writes must complete within the request lifecycle.
-    if (this.shouldRecordDirect) {
-      if (this.storage) {
-        await this.storage.record(event);
+    const effectiveStorage = storageOverride ?? this.storage;
+    const isDirect =
+      isCloudflareSync() ||
+      (storageOverride !== undefined
+        ? (storageOverride as { shouldRecordDirect?: boolean }).shouldRecordDirect === true
+        : this.shouldRecordDirect);
+
+    // Cloudflare Workers (both D1 and KV-only) and direct-write backends must write
+    // directly within the request/waitUntil lifecycle without timer-based buffering
+    // or mutating shared singleton `this.storage` across concurrent requests.
+    if (isDirect) {
+      if (effectiveStorage) {
+        await effectiveStorage.record(event);
       }
       return;
+    }
+
+    if (!this.storage && storageOverride) {
+      this.storage = storageOverride;
     }
 
     // Vercel / Node.js: batch in memory as before
@@ -265,22 +279,28 @@ export class BatchUsageRecorder {
   }
 }
 
-// Module-level singleton — persists across warm invocations in serverless
-let _batchRecorder: BatchUsageRecorder | null = null;
+// Shared singleton on globalThis so separate Next.js / OpenNext route bundles
+// (/v1/chat/completions, /v1/messages, /v1/responses) coalesce into one buffer & timer.
+type GlobalWithBatchRecorder = typeof globalThis & {
+  __aiRelayBatchUsageRecorder?: BatchUsageRecorder | null;
+  __aiRelayBatchShutdownHooked?: boolean;
+};
 
 /**
  * Get or create the singleton batch recorder.
- * In serverless, this persists across warm invocations (module scope).
+ * Shared across route bundles in the same isolate/process via globalThis.
  */
 export function getBatchRecorder(): BatchUsageRecorder {
-  if (!_batchRecorder) {
-    _batchRecorder = new BatchUsageRecorder();
+  const g = globalThis as GlobalWithBatchRecorder;
+  if (!g.__aiRelayBatchUsageRecorder) {
+    g.__aiRelayBatchUsageRecorder = new BatchUsageRecorder();
 
     // Best-effort graceful shutdown — only in Node.js (not Edge/Workers runtimes
     // where process.on exists but is a no-op or throws).
-    if (typeof process !== 'undefined' && typeof process.on === 'function') {
+    if (!g.__aiRelayBatchShutdownHooked && typeof process !== 'undefined' && typeof process.on === 'function') {
+      g.__aiRelayBatchShutdownHooked = true;
       const shutdown = () => {
-        _batchRecorder?.flush().catch(() => {});
+        (globalThis as GlobalWithBatchRecorder).__aiRelayBatchUsageRecorder?.flush().catch(() => {});
       };
       try {
         process.on('SIGTERM', shutdown);
@@ -291,15 +311,16 @@ export function getBatchRecorder(): BatchUsageRecorder {
       }
     }
   }
-  return _batchRecorder;
+  return g.__aiRelayBatchUsageRecorder;
 }
 
 /**
  * For testing only.
  */
 export function __resetBatchRecorder(): void {
-  if (_batchRecorder) {
-    _batchRecorder.destroy().catch(() => {});
-    _batchRecorder = null;
+  const g = globalThis as GlobalWithBatchRecorder;
+  if (g.__aiRelayBatchUsageRecorder) {
+    g.__aiRelayBatchUsageRecorder.destroy().catch(() => {});
+    g.__aiRelayBatchUsageRecorder = null;
   }
 }

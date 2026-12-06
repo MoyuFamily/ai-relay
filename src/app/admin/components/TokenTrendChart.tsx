@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo, memo } from 'react';
 import {
   AreaChart,
   Area,
@@ -91,7 +91,40 @@ interface TokenTrendChartProps {
   lang?: 'zh' | 'en';
 }
 
-export default function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChartProps) {
+interface ChartTooltipProps {
+  active?: boolean;
+  payload?: Array<{ color?: string; name?: string; value: number }>;
+  label?: string;
+  formatDate: (date: string) => string;
+  totalLabel: string;
+}
+
+function ChartTooltip({ active, payload, label, formatDate, totalLabel }: ChartTooltipProps) {
+  if (!active || !payload?.length) return null;
+  return (
+    <div style={{
+      backgroundColor: '#1a1a2e',
+      border: '1px solid #333',
+      borderRadius: '8px',
+      padding: '0.75rem 1rem',
+      fontSize: '0.85rem',
+    }}>
+      <div style={{ color: '#888', marginBottom: '0.5rem' }}>{label ? formatDate(label) : ''}</div>
+      {payload.map((entry, i) => (
+        <div key={i} style={{ color: entry.color, marginBottom: '0.25rem' }}>
+          {entry.name}: {formatLargeNumber(entry.value)}
+        </div>
+      ))}
+      {payload.length >= 2 && (
+        <div style={{ color: '#666', marginTop: '0.5rem', borderTop: '1px solid #333', paddingTop: '0.5rem' }}>
+          {totalLabel}: {formatLargeNumber(payload.reduce((sum, p) => sum + p.value, 0))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChartProps) {
   const [data, setData] = useState<UsageTrendData | null>(null);
   const [granularity, setGranularity] = useState<Granularity>('day');
   const [range, setRange] = useState('7d');
@@ -196,57 +229,33 @@ export default function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChart
       : d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' });
   };
 
-  // Get chart data based on selected provider
-  const chartData = (() => {
+  // Memoize provider summaries sorted by consumption volume descending
+  const sortedProviders = useMemo(() => {
+    if (!data) return [];
+    return [...data.providers]
+      .map((p) => ({
+        ...p,
+        totalTokens: p.data.reduce((sum, d) => sum + d.totalTokens, 0),
+      }))
+      .sort((a, b) => b.totalTokens - a.totalTokens);
+  }, [data]);
+
+  const chartData = useMemo(() => {
     if (!data) return [];
     if (selectedProvider === 'all') {
       return data.global;
     }
     const provider = data.providers.find((p) => p.provider === selectedProvider);
     return provider?.data || [];
-  })();
+  }, [data, selectedProvider]);
 
-  // Available providers (including 'all', sorted by consumption volume descending)
-  const availableProviders = data
-    ? [
-        'all',
-        ...[...data.providers]
-          .map((p) => ({
-            provider: p.provider,
-            totalTokens: p.data.reduce((sum, d) => sum + d.totalTokens, 0),
-          }))
-          .sort((a, b) => b.totalTokens - a.totalTokens)
-          .map((p) => p.provider),
-      ]
-    : ['all'];
+  const availableProviders = useMemo(
+    () => ['all', ...sortedProviders.map((p) => p.provider)],
+    [sortedProviders]
+  );
 
   const trendEstimated = data?.sampling?.estimated === true;
   const trendSamplePercent = Math.round((data?.sampling?.sampleRate ?? 1) * 100);
-
-  const CustomTooltip = ({ active, payload, label }: any) => {
-    if (!active || !payload?.length) return null;
-    return (
-      <div style={{
-        backgroundColor: '#1a1a2e',
-        border: '1px solid #333',
-        borderRadius: '8px',
-        padding: '0.75rem 1rem',
-        fontSize: '0.85rem',
-      }}>
-        <div style={{ color: '#888', marginBottom: '0.5rem' }}>{fmtTooltipDate(label)}</div>
-        {payload.map((entry: any, i: number) => (
-          <div key={i} style={{ color: entry.color, marginBottom: '0.25rem' }}>
-            {entry.name}: {formatLargeNumber(entry.value)}
-          </div>
-        ))}
-        {payload.length >= 2 && (
-          <div style={{ color: '#666', marginTop: '0.5rem', borderTop: '1px solid #333', paddingTop: '0.5rem' }}>
-            {t.total}: {formatLargeNumber(payload.reduce((sum: number, p: any) => sum + p.value, 0))}
-          </div>
-        )}
-      </div>
-    );
-  };
 
   return (
     <section style={{
@@ -393,7 +402,7 @@ export default function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChart
                   stroke="#555"
                   tick={{ fontSize: 12 }}
                 />
-                <Tooltip content={<CustomTooltip />} />
+                <Tooltip content={<ChartTooltip formatDate={fmtTooltipDate} totalLabel={t.total} />} />
                 <Legend
                   wrapperStyle={{ fontSize: '0.85rem', color: '#888' }}
                 />
@@ -433,7 +442,7 @@ export default function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChart
                   stroke="#555"
                   tick={{ fontSize: 12 }}
                 />
-                <Tooltip content={<CustomTooltip />} />
+                <Tooltip content={<ChartTooltip formatDate={fmtTooltipDate} totalLabel={t.total} />} />
                 <Area
                   type="monotone"
                   dataKey="totalTokens"
@@ -455,13 +464,7 @@ export default function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChart
               gap: '0.75rem',
               marginTop: '1rem',
             }}>
-              {[...data.providers]
-                .map((p) => ({
-                  ...p,
-                  totalTokens: p.data.reduce((sum, d) => sum + d.totalTokens, 0),
-                }))
-                .sort((a, b) => b.totalTokens - a.totalTokens)
-                .map((p) => {
+              {sortedProviders.map((p) => {
                   const color = PROVIDER_COLORS[p.provider] || '#888';
                   return (
                     <div
@@ -504,3 +507,5 @@ export default function TokenTrendChart({ apiKey, lang = 'zh' }: TokenTrendChart
     </section>
   );
 }
+
+export default memo(TokenTrendChart);

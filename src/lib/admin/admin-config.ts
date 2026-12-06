@@ -651,22 +651,22 @@ export async function detectFallbackCycle(
   const allProviders = await getAllProviders();
 
   const fallbackGraph: Record<string, string[]> = {};
-  for (const pName of Object.keys(allProviders)) {
-    if (pName === providerName) {
-      fallbackGraph[pName] = proposedChain.map((entry) => {
-        const colonIdx = entry.indexOf(':');
-        return colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
-      });
-    } else {
-      const prov = allProviders[pName];
-      const staticFallbacks = prov.fallbackProviders || (prov.fallbackProvider ? [prov.fallbackProvider] : []);
-      const chain = await getFallbackChain(pName, staticFallbacks);
-      fallbackGraph[pName] = chain.map((entry) => {
-        const colonIdx = entry.indexOf(':');
-        return colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
-      });
-    }
-  }
+  const stripModel = (entry: string) => {
+    const colonIdx = entry.indexOf(':');
+    return colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
+  };
+  await Promise.all(
+    Object.keys(allProviders).map(async (pName) => {
+      if (pName === providerName) {
+        fallbackGraph[pName] = proposedChain.map(stripModel);
+      } else {
+        const prov = allProviders[pName];
+        const staticFallbacks = prov.fallbackProviders || (prov.fallbackProvider ? [prov.fallbackProvider] : []);
+        const chain = await getFallbackChain(pName, staticFallbacks);
+        fallbackGraph[pName] = chain.map(stripModel);
+      }
+    })
+  );
 
   const visited = new Set<string>();
   const path: string[] = [];
@@ -857,7 +857,9 @@ export async function getAllManagedKeys(): Promise<Record<string, string[]>> {
     const out: Record<string, string[]> = {};
     if (providerKeyNames.length > 0) {
       const values = await withTimeout(
-        Promise.all(providerKeyNames.map((k: string) => kv.get(k))),
+        typeof kv.mget === 'function'
+          ? kv.mget(providerKeyNames)
+          : Promise.all(providerKeyNames.map((k: string) => kv.get(k))),
         1000,
         providerKeyNames.map(() => null),
         'getAllManagedKeys:getValues'
@@ -1284,35 +1286,51 @@ export async function exportBackupData(): Promise<Record<string, any>> {
     ...Object.keys(customProviders)
   ]));
 
-  // 2. Fetch all keys and fallback overrides in parallel
+  // 2. Fetch all keys, fallback overrides, and global configs in parallel (batched via mget when available)
   const keysPayload: Record<string, string[]> = {};
   const fallbacksPayload: Record<string, string[]> = {};
 
-  const keysPromises = allProviderNames.map(async (name) => {
-    try {
-      const keys = await getManagedKeys(name, true);
-      if (keys && keys.length > 0) {
-        keysPayload[name] = keys;
-      }
-    } catch {
-      // Ignore errors for individual provider lookups
-    }
-  });
-
-  const fallbacksPromises = allProviderNames.map(async (name) => {
-    try {
-      // Query the KV key directly to only back up custom overrides rather than static defaults
-      const raw = await kv.get(`${PREFIX.fallbacks}${name}`);
-      if (raw) {
-        const parsed = parseJsonOrArray(raw);
-        if (parsed && parsed.length > 0) {
-          fallbacksPayload[name] = parsed;
+  const fetchBatch = async () => {
+    if (allProviderNames.length === 0) return;
+    if (typeof kv.mget === 'function') {
+      const keyKeys = allProviderNames.map((name) => `${PREFIX.keys}${name}`);
+      const fbKeys = allProviderNames.map((name) => `${PREFIX.fallbacks}${name}`);
+      const combined = await kv.mget([...keyKeys, ...fbKeys]);
+      const n = allProviderNames.length;
+      for (let i = 0; i < n; i++) {
+        const name = allProviderNames[i];
+        const rawKeys = combined?.[i];
+        if (rawKeys) {
+          const parsed = parseJsonOrArray(rawKeys);
+          if (parsed && parsed.length > 0) keysPayload[name] = parsed;
+        }
+        const rawFb = combined?.[n + i];
+        if (rawFb) {
+          const parsedFb = parseJsonOrArray(rawFb);
+          if (parsedFb && parsedFb.length > 0) fallbacksPayload[name] = parsedFb;
         }
       }
-    } catch {
-      // Ignore
+      return;
     }
-  });
+
+    await Promise.all([
+      ...allProviderNames.map(async (name) => {
+        try {
+          const keys = await getManagedKeys(name, true);
+          if (keys && keys.length > 0) keysPayload[name] = keys;
+        } catch { /* ignore */ }
+      }),
+      ...allProviderNames.map(async (name) => {
+        try {
+          const raw = await kv.get(`${PREFIX.fallbacks}${name}`);
+          if (raw) {
+            const parsed = parseJsonOrArray(raw);
+            if (parsed && parsed.length > 0) fallbacksPayload[name] = parsed;
+          }
+        } catch { /* ignore */ }
+      }),
+    ]);
+  };
 
   // 3. Fetch global configurations
   const [quota, modelAliases, priorityRules, webhooks] = await Promise.all([
@@ -1320,8 +1338,7 @@ export async function exportBackupData(): Promise<Record<string, any>> {
     getModelAliasConfig(true),
     getPriorityRules(true),
     getWebhookSettings(),
-    ...keysPromises,
-    ...fallbacksPromises
+    fetchBatch(),
   ]);
 
   return {
@@ -1792,47 +1809,54 @@ export async function importStatsData(payload: Record<string, any>): Promise<voi
       const sql = getPostgresSql();
       await ensureSelfHostedPostgresSchema(sql);
 
+      const rowMap = new Map<string, {
+        date: string;
+        provider: string;
+        requests: number;
+        tokens: number;
+        prompt_tokens: number;
+        completion_tokens: number;
+      }>();
+
       for (const [date, raw] of Object.entries(usageDaily as Record<string, any>)) {
-        if (!raw || typeof raw !== 'object') continue;
+        if (!date || !raw || typeof raw !== 'object') continue;
+        rowMap.set(`${date}\0`, {
+          date,
+          provider: '',
+          requests: Number(raw.requests || 0),
+          tokens: Number(raw.tokens || 0),
+          prompt_tokens: Number(raw.promptTokens || 0),
+          completion_tokens: Number(raw.completionTokens || 0),
+        });
+      }
+
+      for (const [provider, datesData] of Object.entries(usageProviderDaily as Record<string, Record<string, any>>)) {
+        if (!provider || !datesData || typeof datesData !== 'object') continue;
+        for (const [date, raw] of Object.entries(datesData)) {
+          if (!date || !raw || typeof raw !== 'object') continue;
+          rowMap.set(`${date}\0${provider}`, {
+            date,
+            provider,
+            requests: Number(raw.requests || 0),
+            tokens: Number(raw.tokens || 0),
+            prompt_tokens: Number(raw.promptTokens || 0),
+            completion_tokens: Number(raw.completionTokens || 0),
+          });
+        }
+      }
+
+      const rows = Array.from(rowMap.values());
+      const CHUNK_SIZE = 200;
+      for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+        const chunk = rows.slice(i, i + CHUNK_SIZE);
         await sql`
-          INSERT INTO daily_usage (date, provider, requests, tokens, prompt_tokens, completion_tokens)
-          VALUES (
-            ${date},
-            '',
-            ${Number(raw.requests || 0)},
-            ${Number(raw.tokens || 0)},
-            ${Number(raw.promptTokens || 0)},
-            ${Number(raw.completionTokens || 0)}
-          )
+          INSERT INTO daily_usage ${sql(chunk, 'date', 'provider', 'requests', 'tokens', 'prompt_tokens', 'completion_tokens')}
           ON CONFLICT (date, provider) DO UPDATE SET
             requests = EXCLUDED.requests,
             tokens = EXCLUDED.tokens,
             prompt_tokens = EXCLUDED.prompt_tokens,
             completion_tokens = EXCLUDED.completion_tokens
         `;
-      }
-
-      for (const [provider, datesData] of Object.entries(usageProviderDaily as Record<string, Record<string, any>>)) {
-        if (!datesData || typeof datesData !== 'object') continue;
-        for (const [date, raw] of Object.entries(datesData)) {
-          if (!raw || typeof raw !== 'object') continue;
-          await sql`
-            INSERT INTO daily_usage (date, provider, requests, tokens, prompt_tokens, completion_tokens)
-            VALUES (
-              ${date},
-              ${provider},
-              ${Number(raw.requests || 0)},
-              ${Number(raw.tokens || 0)},
-              ${Number(raw.promptTokens || 0)},
-              ${Number(raw.completionTokens || 0)}
-            )
-            ON CONFLICT (date, provider) DO UPDATE SET
-              requests = EXCLUDED.requests,
-              tokens = EXCLUDED.tokens,
-              prompt_tokens = EXCLUDED.prompt_tokens,
-              completion_tokens = EXCLUDED.completion_tokens
-          `;
-        }
       }
     } catch {
       // Non-critical: Postgres relational sync failure should not fail KV backup import

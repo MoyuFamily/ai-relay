@@ -18,19 +18,9 @@ jobs:
     env:
       CLOUDFLARE_PAGES_PROJECT_NAME: ${{ vars.CLOUDFLARE_PAGES_PROJECT_NAME || 'ai-relay' }}
       CLOUDFLARE_PAGES_PRODUCTION_BRANCH: main
+      NEXT_TELEMETRY_DISABLED: '1'
 
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
       - name: Verify required secrets
         run: |
           if [ -z "${{ secrets.CLOUDFLARE_API_TOKEN }}" ]; then
@@ -55,6 +45,18 @@ jobs:
           fi
 
           echo "✅ All required secrets are configured"
+
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Provision Cloudflare resources
         env:
@@ -249,6 +251,7 @@ jobs:
         run: pnpm exec opennextjs-cloudflare build --dangerouslyUseUnsupportedNextVersion
         env:
           NODE_ENV: production
+          SKIP_NEXT_CHECKS: '1'
 
       - name: Adapt Build Output for Cloudflare Pages
         run: |

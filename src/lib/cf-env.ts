@@ -18,6 +18,60 @@ export interface CFEnv {
   DB: import('@cloudflare/workers-types').D1Database;
 }
 
+const CLOUDFLARE_CONTEXT_SYMBOL = Symbol.for('__cloudflare-context__');
+
+type OpenNextModule = {
+  getCloudflareContext: (options?: { async?: boolean }) => any;
+};
+
+type NextServerModule = {
+  after?: (fn: () => void | Promise<void>) => void;
+};
+
+interface CachedRuntimeLoaders {
+  openNextLoaded: boolean;
+  openNextModule: OpenNextModule | null;
+  nextServerLoaded: boolean;
+  nextServerAfter: ((fn: () => void | Promise<void>) => void) | null;
+}
+
+const runtimeLoaders: CachedRuntimeLoaders = ((globalThis as any).__aiRelayCfRuntimeLoaders ??= {
+  openNextLoaded: false,
+  openNextModule: null,
+  nextServerLoaded: false,
+  nextServerAfter: null,
+});
+
+function getOpenNextModule(): OpenNextModule | null {
+  if (!runtimeLoaders.openNextLoaded) {
+    runtimeLoaders.openNextLoaded = true;
+    try {
+      runtimeLoaders.openNextModule = require('@opennextjs/cloudflare') as OpenNextModule;
+    } catch {
+      runtimeLoaders.openNextModule = null;
+    }
+  }
+  return runtimeLoaders.openNextModule;
+}
+
+function getNextServerAfter(): ((fn: () => void | Promise<void>) => void) | null {
+  if (!runtimeLoaders.nextServerLoaded) {
+    runtimeLoaders.nextServerLoaded = true;
+    try {
+      const nextServer = require('next/server') as NextServerModule;
+      runtimeLoaders.nextServerAfter =
+        typeof nextServer?.after === 'function' ? nextServer.after : null;
+    } catch {
+      runtimeLoaders.nextServerAfter = null;
+    }
+  }
+  return runtimeLoaders.nextServerAfter;
+}
+
+function getCloudflareContextFromGlobal(): any {
+  return (globalThis as any)[CLOUDFLARE_CONTEXT_SYMBOL];
+}
+
 function isCloudflareWorkersRuntime(): boolean {
   if (process.env.CF_PAGES === '1') return true;
   if (typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers') {
@@ -40,17 +94,17 @@ export function getCFEnvSync(): CFEnv | null {
     return null;
   }
 
-  try {
-    const { getCloudflareContext } = require('@opennextjs/cloudflare');
-    const context = getCloudflareContext();
-    if (context && context.env) {
-      const env = context.env as Partial<CFEnv>;
-      // Only treat context as Cloudflare if real CF bindings exist or we are in workerd/CF_PAGES.
-      if (env.KV || env.DB || isCloudflareWorkersRuntime()) {
-        return context.env as unknown as CFEnv;
-      }
+  // Fast path: @opennextjs/cloudflare stores the request-scoped context directly on
+  // globalThis[Symbol.for('__cloudflare-context__')]. Checking it first avoids
+  // repeated require() disk probes and Error stack allocations on Docker/VPS/CLI/tests.
+  const context = getCloudflareContextFromGlobal();
+  if (context && context.env) {
+    const env = context.env as Partial<CFEnv>;
+    // Only treat context as Cloudflare if real CF bindings exist or we are in workerd/CF_PAGES.
+    if (env.KV || env.DB || isCloudflareWorkersRuntime()) {
+      return context.env as unknown as CFEnv;
     }
-  } catch {}
+  }
   return null;
 }
 
@@ -69,9 +123,16 @@ export async function getCFEnv(): Promise<CFEnv | null> {
     return null;
   }
 
+  // Outside workerd/CF_PAGES/Next dev, skip async wrangler lookup when no context symbol exists.
+  if (!isCloudflareWorkersRuntime() && process.env.NODE_ENV !== 'development') {
+    return null;
+  }
+
+  const openNext = getOpenNextModule();
+  if (!openNext) return null;
+
   try {
-    const { getCloudflareContext } = require('@opennextjs/cloudflare');
-    const context = await getCloudflareContext({ async: true });
+    const context = await openNext.getCloudflareContext({ async: true });
     if (context && context.env) {
       const env = context.env as Partial<CFEnv>;
       if (env.KV || env.DB || isCloudflareWorkersRuntime()) {
@@ -113,28 +174,26 @@ export function runAfterResponse(work: () => Promise<void>): void {
   const settled = promise.catch(() => {});
 
   if (!shouldSkipCloudflareContext()) {
-    try {
-      const { getCloudflareContext } = require('@opennextjs/cloudflare');
-      const context = getCloudflareContext();
-      if (context && typeof context.ctx?.waitUntil === 'function') {
-        context.ctx.waitUntil(settled);
-        return;
-      }
-    } catch {
-      // Fall through to Next.js after() / fire-and-forget.
+    const context = getCloudflareContextFromGlobal();
+    if (context && typeof context.ctx?.waitUntil === 'function') {
+      context.ctx.waitUntil(settled);
+      return;
     }
   }
 
   // Next.js 15 `after()` — hooks Vercel `waitUntil` automatically when called
-  // synchronously inside a route handler request scope.
-  try {
-    const nextServer = require('next/server') as { after?: (fn: () => void | Promise<void>) => void };
-    if (typeof nextServer?.after === 'function') {
-      nextServer.after(() => settled);
+  // synchronously inside a route handler request scope. Skip outside Next.js runtimes
+  // (CLI / unit tests) so we avoid throwing a request-scope error on every call.
+  if (process.env.VERCEL || process.env.VERCEL_ENV || process.env.NEXT_RUNTIME) {
+    const afterFn = getNextServerAfter();
+    if (afterFn) {
+      try {
+        afterFn(() => settled);
+      } catch {
+        // Outside a Next.js request scope (post-return stream, background timers) —
+        // the fire-and-forget `settled` promise above still runs.
+      }
     }
-  } catch {
-    // Outside a Next.js request scope (tests, CLI, post-return stream) — the
-    // fire-and-forget `settled` promise above still runs.
   }
 }
 
@@ -166,7 +225,15 @@ export function createAfterStreamHook(): AfterStreamHook {
     resolveDeferred = null;
   };
 
-  if (process.env.VERCEL || process.env.VERCEL_ENV) {
+  // Register a deferred waitUntil upfront synchronously inside the route handler
+  // on both Vercel (Fluid Compute `after()`) and Cloudflare Workers (`ctx.waitUntil`)
+  // so post-stream usage/log writes stay alive even after `controller.close()`
+  // without relying on AsyncLocalStorage propagation inside `ReadableStream.pull()`.
+  const needsDeferredWaitUntil =
+    Boolean(process.env.VERCEL || process.env.VERCEL_ENV) ||
+    (!shouldSkipCloudflareContext() && typeof getCloudflareContextFromGlobal()?.ctx?.waitUntil === 'function');
+
+  if (needsDeferredWaitUntil) {
     const deferred = new Promise<void>((resolve) => {
       resolveDeferred = resolve;
     });

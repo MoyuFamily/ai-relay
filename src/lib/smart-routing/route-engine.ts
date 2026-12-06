@@ -16,69 +16,103 @@ import type {
   LatencyStats,
 } from './types';
 import { getKV } from './kv-client';
-import { getLatencyStats, getSuccessRate, recordLatency } from './latency-tracker';
+import { getLatencyStats, getProviderMetrics, recordLatency } from './latency-tracker';
 import { routeByStrategy } from './strategy';
+import { getAllProviders, providerSupportsModel } from '../providers';
+import { getKeyPoolStats } from '../relay/key-pool';
+import { isCloudflareSync } from '../cf-env';
 
 // ---------------------------------------------------------------------------
-// In-memory route table + health tracking
+// In-memory route table + health tracking (shared on globalThis across route bundles)
 // ---------------------------------------------------------------------------
 
-/** Current routing config (cached in memory, refreshed from KV) */
-let cachedConfig: RoutingConfig | null = null;
 const CONFIG_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-let lastConfigFetch = 0;
-
-/** Provider failure counters (in-memory, resets on cold start) */
-const failureCounters = new Map<string, number>();
-const lastFailureAt = new Map<string, number>();
-const lastSuccessAt = new Map<string, number>();
-
-/** Recent routing switches (capped at 50) */
-const recentSwitches: Array<{
-  from: string;
-  to: string;
-  reason: string;
-  timestamp: number;
-}> = [];
 const MAX_SWITCH_LOG = 50;
 
-/** Recovery probe tracking: provider → last probe timestamp */
-const lastProbeAt = new Map<string, number>();
+interface SharedRouteEngineState {
+  cachedConfig: RoutingConfig | null;
+  lastConfigFetch: number;
+  inflightConfig: Promise<RoutingConfig> | null;
+  failureCounters: Map<string, number>;
+  lastFailureAt: Map<string, number>;
+  lastSuccessAt: Map<string, number>;
+  recentSwitches: Array<{
+    from: string;
+    to: string;
+    reason: string;
+    timestamp: number;
+  }>;
+  lastProbeAt: Map<string, number>;
+  totalRequests: number;
+  routingSince: number;
+}
 
-/** Request counter */
-let totalRequests = 0;
-const routingSince = Date.now();
+const routeState: SharedRouteEngineState = ((globalThis as any).__aiRelayRouteEngineState ??= {
+  cachedConfig: null,
+  lastConfigFetch: 0,
+  inflightConfig: null,
+  failureCounters: new Map<string, number>(),
+  lastFailureAt: new Map<string, number>(),
+  lastSuccessAt: new Map<string, number>(),
+  recentSwitches: [],
+  lastProbeAt: new Map<string, number>(),
+  totalRequests: 0,
+  routingSince: Date.now(),
+});
+
+const failureCounters = routeState.failureCounters;
+const lastFailureAt = routeState.lastFailureAt;
+const lastSuccessAt = routeState.lastSuccessAt;
+const recentSwitches = routeState.recentSwitches;
+const lastProbeAt = routeState.lastProbeAt;
 
 // ---------------------------------------------------------------------------
 // Config management
 // ---------------------------------------------------------------------------
 
 /**
- * Load routing config from KV with in-memory cache.
+ * Load routing config from KV with in-memory cache + singleflight deduplication.
  */
 export async function getRoutingConfig(): Promise<RoutingConfig> {
   const now = Date.now();
-  if (cachedConfig && now - lastConfigFetch < CONFIG_CACHE_TTL_MS) {
-    return cachedConfig;
+  if (routeState.cachedConfig && now - routeState.lastConfigFetch < CONFIG_CACHE_TTL_MS) {
+    return routeState.cachedConfig;
+  }
+  const allowSingleflight = !isCloudflareSync();
+  if (allowSingleflight && routeState.inflightConfig) {
+    return routeState.inflightConfig;
   }
 
-  try {
-    const kv = await getKV();
-    if (kv) {
-      const stored = (await kv.get('relay:route:config')) as RoutingConfig | null;
-      if (stored && typeof stored === 'object') {
-        cachedConfig = { ...getDefaultConfig(), ...stored };
-        lastConfigFetch = now;
-        return cachedConfig;
+  const loadPromise = (async (): Promise<RoutingConfig> => {
+    try {
+      const kv = await getKV();
+      if (kv) {
+        const stored = (await kv.get('relay:route:config')) as RoutingConfig | null;
+        if (stored && typeof stored === 'object') {
+          routeState.cachedConfig = { ...getDefaultConfig(), ...stored };
+          routeState.lastConfigFetch = Date.now();
+          return routeState.cachedConfig;
+        }
       }
+    } catch {
+      // Fall through to default
     }
-  } catch {
-    // Fall through to default
-  }
 
-  cachedConfig = getDefaultConfig();
-  lastConfigFetch = now;
-  return cachedConfig;
+    routeState.cachedConfig = getDefaultConfig();
+    routeState.lastConfigFetch = Date.now();
+    return routeState.cachedConfig;
+  })();
+
+  if (allowSingleflight) {
+    routeState.inflightConfig = loadPromise;
+  }
+  try {
+    return await loadPromise;
+  } finally {
+    if (allowSingleflight && routeState.inflightConfig === loadPromise) {
+      routeState.inflightConfig = null;
+    }
+  }
 }
 
 /**
@@ -111,8 +145,8 @@ export async function saveRoutingConfig(config: Partial<RoutingConfig>): Promise
     // Best effort
   }
 
-  cachedConfig = updated;
-  lastConfigFetch = Date.now();
+  routeState.cachedConfig = updated;
+  routeState.lastConfigFetch = Date.now();
   return updated;
 }
 
@@ -149,7 +183,7 @@ export function recordProviderResult(
   // Record latency
   recordLatency(provider, latencyMs, success, statusCode);
 
-  totalRequests++;
+  routeState.totalRequests++;
 
   if (success) {
     failureCounters.set(provider, 0);
@@ -161,12 +195,11 @@ export function recordProviderResult(
   }
 }
 
-/**
- * Get health info for a provider.
- */
-export async function getProviderHealth(provider: string, displayName?: string): Promise<ProviderHealthInfo> {
-  const latencyStats = await getLatencyStats(provider);
-  const successRate = await getSuccessRate(provider);
+async function getProviderHealthWithStats(
+  provider: string,
+  displayName?: string
+): Promise<{ health: ProviderHealthInfo; stats: LatencyStats }> {
+  const { stats: latencyStats, successRate } = await getProviderMetrics(provider);
   const failures = failureCounters.get(provider) || 0;
 
   let status: ProviderHealthStatus = 'unknown';
@@ -177,17 +210,28 @@ export async function getProviderHealth(provider: string, displayName?: string):
   }
 
   return {
-    provider,
-    displayName: displayName || provider,
-    status,
-    avgLatencyMs: latencyStats.avgLatencyMs,
-    successRate,
-    consecutiveFailures: failures,
-    lastFailureAt: lastFailureAt.get(provider) || 0,
-    lastSuccessAt: lastSuccessAt.get(provider) || 0,
-    availableKeys: 0,  // Filled by caller from key pool stats
-    totalKeys: 0,
+    health: {
+      provider,
+      displayName: displayName || provider,
+      status,
+      avgLatencyMs: latencyStats.avgLatencyMs,
+      successRate,
+      consecutiveFailures: failures,
+      lastFailureAt: lastFailureAt.get(provider) || 0,
+      lastSuccessAt: lastSuccessAt.get(provider) || 0,
+      availableKeys: 0, // Filled by caller from key pool stats
+      totalKeys: 0,
+    },
+    stats: latencyStats,
   };
+}
+
+/**
+ * Get health info for a provider.
+ */
+export async function getProviderHealth(provider: string, displayName?: string): Promise<ProviderHealthInfo> {
+  const { health } = await getProviderHealthWithStats(provider, displayName);
+  return health;
 }
 
 /**
@@ -237,11 +281,11 @@ export async function smartRoute(
 ): Promise<RoutingDecision> {
   const config = await getRoutingConfig();
 
+  const latencyMap = new Map<string, LatencyStats>();
+
   if (!providerHealthMap) {
     providerHealthMap = new Map();
-    const { getAllProviders, providerSupportsModel } = await import('../providers');
     const allProviders = await getAllProviders();
-    const { getKeyPoolStats } = await import('../relay/key-pool');
     const poolStats = getKeyPoolStats() as Record<string, { total: number; available: number }>;
 
     const lowerModel = requestedModel.toLowerCase();
@@ -252,27 +296,29 @@ export async function smartRoute(
       if (name !== requestedProvider && !providerSupportsModel(p, lowerModel)) {
         return null;
       }
-      const health = await getProviderHealth(name, p.displayName);
+      const { health, stats: latencyStats } = await getProviderHealthWithStats(name, p.displayName);
       const stats = poolStats[name];
       if (stats) {
         health.availableKeys = stats.available;
         health.totalKeys = stats.total;
       }
-      return [name, health] as const;
+      return [name, health, latencyStats] as const;
     });
 
     const healthEntries = (await Promise.all(healthPromises)).filter(
-      (entry): entry is readonly [string, ProviderHealthInfo] => entry !== null
+      (entry): entry is readonly [string, ProviderHealthInfo, LatencyStats] => entry !== null
     );
-    for (const [name, health] of healthEntries) {
+    for (const [name, health, latencyStats] of healthEntries) {
       providerHealthMap.set(name, health);
+      latencyMap.set(name, latencyStats);
     }
-  }
-
-  // Build latency map once — cache is warm from getProviderHealth calls above
-  const latencyMap = new Map<string, LatencyStats>();
-  for (const name of providerHealthMap.keys()) {
-    latencyMap.set(name, await getLatencyStats(name));
+  } else {
+    // Caller provided a pre-built health map — fetch latency stats in parallel
+    const names = Array.from(providerHealthMap.keys());
+    const statsList = await Promise.all(names.map((name) => getLatencyStats(name)));
+    for (let i = 0; i < names.length; i++) {
+      latencyMap.set(names[i], statsList[i]);
+    }
   }
 
   // If recovery condition is met, clear the failure counter so the provider becomes eligible again.
@@ -319,27 +365,26 @@ export async function getRoutingStatus(
   displayNames?: Record<string, string>
 ): Promise<RoutingStatus> {
   const config = await getRoutingConfig();
-  const activeProviders: ProviderHealthInfo[] = [];
-
-  const { getKeyPoolStats } = await import('../relay/key-pool');
   const poolStats = getKeyPoolStats() as Record<string, { total: number; available: number }>;
 
-  for (const name of providerNames) {
-    const health = await getProviderHealth(name, displayNames?.[name]);
-    const stats = poolStats[name];
-    if (stats) {
-      health.availableKeys = stats.available;
-      health.totalKeys = stats.total;
-    }
-    activeProviders.push(health);
-  }
+  const activeProviders = await Promise.all(
+    providerNames.map(async (name) => {
+      const health = await getProviderHealth(name, displayNames?.[name]);
+      const stats = poolStats[name];
+      if (stats) {
+        health.availableKeys = stats.available;
+        health.totalKeys = stats.total;
+      }
+      return health;
+    })
+  );
 
   return {
     strategy: config.strategy,
     activeProviders,
     recentSwitches: [...recentSwitches].reverse(),
-    totalRequests,
-    routingSince,
+    totalRequests: routeState.totalRequests,
+    routingSince: routeState.routingSince,
   };
 }
 

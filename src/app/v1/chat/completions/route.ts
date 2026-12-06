@@ -14,7 +14,7 @@ import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSi
 import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
 import { mapAnthropicStopReasonToOpenAI, transformAnthropicMessageToOpenAIChat } from '@/lib/relay/transform';
 import { RelayError } from '@/lib/errors';
-import { createUsageEvent, getBatchRecorder } from '@/lib/usage';
+import { createUsageEvent, getBatchRecorder, type UsageStorage } from '@/lib/usage';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
@@ -53,10 +53,11 @@ function wrapStreamWithUsageTracking(
   providerName: string,
   model: string,
   startTime: number,
-  requestPromptTokens: number,
+  getRequestPromptTokens: () => number,
   traceId: string,
   abortUpstream?: () => void,
-  afterStream?: AfterStreamHook
+  afterStream?: AfterStreamHook,
+  usageStorage?: UsageStorage
 ): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
@@ -80,7 +81,7 @@ function wrapStreamWithUsageTracking(
       latencyMs,
       isStream: true,
     });
-    await batchRecorder.record(event);
+    await batchRecorder.record(event, usageStorage);
     await recordRequestLog({
       traceId,
       timestamp: new Date().toISOString(),
@@ -112,20 +113,19 @@ function wrapStreamWithUsageTracking(
         return;
       }
       if (done) {
-        // Stream ended — record usage
+        // Stream ended — schedule usage/log writes off the stream-close critical path
         const finalize = async () => {
           if (lastUsage) {
             await recordUsage(lastUsage.prompt_tokens || 0, lastUsage.completion_tokens || 0);
           } else if (accumulatedContentChars > 0) {
             // Fallback: estimate tokens from accumulated content length.
-            await recordUsage(requestPromptTokens, estimateTokensFromChars(accumulatedContentChars));
+            await recordUsage(getRequestPromptTokens(), estimateTokensFromChars(accumulatedContentChars));
           }
         };
-        if (onVercel && afterStream) {
+        if (afterStream) {
           afterStream.schedule(finalize);
         } else {
-          await finalize();
-          afterStream?.complete();
+          runAfterResponse(finalize);
         }
         controller.close();
         return;
@@ -198,10 +198,11 @@ function wrapAnthropicStreamToOpenAI(
   providerName: string,
   model: string,
   startTime: number,
-  requestPromptTokens: number,
+  getRequestPromptTokens: () => number,
   traceId: string,
   abortUpstream?: () => void,
-  afterStream?: AfterStreamHook
+  afterStream?: AfterStreamHook,
+  usageStorage?: UsageStorage
 ): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
@@ -217,6 +218,7 @@ function wrapAnthropicStreamToOpenAI(
   let finalFinishReason: string | null = null;
   const toolBlocks = new Map<number, { toolCallIndex: number; id: string; name: string }>();
   let nextToolCallIndex = 0;
+  const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 
   async function recordUsage(promptTokens: number, completionTokens: number): Promise<void> {
     if (recorded) return;
@@ -232,7 +234,7 @@ function wrapAnthropicStreamToOpenAI(
       latencyMs,
       isStream: true,
     });
-    await batchRecorder.record(event);
+    await batchRecorder.record(event, usageStorage);
     await recordRequestLog({
       traceId,
       timestamp: new Date().toISOString(),
@@ -274,14 +276,21 @@ function wrapAnthropicStreamToOpenAI(
   }
 
   return new ReadableStream({
-    async start(controller) {
+    async pull(controller) {
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) {
-            const finalPromptTokens = inputTokensFromUsage ?? requestPromptTokens;
+            const finalPromptTokens = inputTokensFromUsage ?? getRequestPromptTokens();
             const finalCompletionTokens = outputTokensFromUsage ?? estimateTokensFromChars(accumulatedContentChars);
-            const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+            ensureRole(controller);
+            controller.enqueue(chunk({}, finalFinishReason || 'stop', {
+              prompt_tokens: finalPromptTokens,
+              completion_tokens: finalCompletionTokens,
+              total_tokens: finalPromptTokens + finalCompletionTokens,
+            }));
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+
             const finalize = async () => {
               try {
                 await recordUsage(finalPromptTokens, finalCompletionTokens);
@@ -292,23 +301,16 @@ function wrapAnthropicStreamToOpenAI(
                 console.error('[Usage] anthropic-to-openai stream recordUsage failed:', error);
               }
             };
-            if (onVercel && afterStream) {
+            if (afterStream) {
               afterStream.schedule(finalize);
             } else {
-              await finalize();
-              afterStream?.complete();
+              runAfterResponse(finalize);
             }
-            ensureRole(controller);
-            controller.enqueue(chunk({}, finalFinishReason || 'stop', {
-              prompt_tokens: finalPromptTokens,
-              completion_tokens: finalCompletionTokens,
-              total_tokens: finalPromptTokens + finalCompletionTokens,
-            }));
-            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
             controller.close();
-            break;
+            return;
           }
 
+          let emitted = false;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
@@ -328,6 +330,7 @@ function wrapAnthropicStreamToOpenAI(
                   inputTokensFromUsage = parsed.message.usage.input_tokens;
                 }
                 ensureRole(controller);
+                emitted = true;
                 continue;
               }
 
@@ -347,6 +350,7 @@ function wrapAnthropicStreamToOpenAI(
                     },
                   ],
                 }));
+                emitted = true;
                 continue;
               }
 
@@ -356,6 +360,7 @@ function wrapAnthropicStreamToOpenAI(
                   const text = parsed.delta.text || '';
                   accumulatedContentChars += text.length;
                   controller.enqueue(chunk({ content: text }));
+                  emitted = true;
                 } else if (parsed.delta.type === 'input_json_delta') {
                   const block = toolBlocks.get(parsed.index);
                   if (block) {
@@ -369,6 +374,7 @@ function wrapAnthropicStreamToOpenAI(
                         },
                       ],
                     }));
+                    emitted = true;
                   }
                 }
                 continue;
@@ -384,6 +390,9 @@ function wrapAnthropicStreamToOpenAI(
               // Ignore malformed SSE payloads and continue streaming valid chunks.
             }
           }
+
+          // Respect downstream backpressure: yield to pull() once at least one chunk is enqueued.
+          if (emitted) return;
         }
       } catch (error) {
         afterStream?.complete();
@@ -436,7 +445,7 @@ export async function POST(request: NextRequest) {
   const traceId = request.headers.get('x-request-id') || `trace_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const routeStartTime = Date.now();
   let requestedModel: string | undefined;
-  // 1. Validate authentication
+  // 1. Validate authentication first so unauthenticated 401s never touch storage or buffer body
   if (!(await validateAuth(request))) {
     return new Response(
       JSON.stringify({
@@ -465,19 +474,24 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const usageStorage = await createUsageStorage();
-  batchRecorder.setStorage(usageStorage as any);
-
-  // 2. Parse request body
-  // Keep the original request text across ALL platforms (Cloudflare, Vercel,
-  // and self-hosted Node) so the relay can forward it byte-for-byte whenever
-  // the outgoing body is unchanged, skipping a costly JSON.stringify of large
-  // contexts (saves CF 10ms CPU and Vercel Fluid Compute Active CPU / memory).
+  // 2. Initialize usage storage in parallel with reading request body
   const onCloudflare = isCloudflareSync();
+  const [usageStorage, rawBodyResult] = await Promise.all([
+    createUsageStorage(),
+    request.text().then(
+      (text) => ({ ok: true as const, text }),
+      () => ({ ok: false as const, text: '' })
+    ),
+  ]);
+  if (!onCloudflare) {
+    batchRecorder.setStorage(usageStorage as any);
+  }
+
   let body;
   let rawBody: string | undefined;
   try {
-    rawBody = await request.text();
+    if (!rawBodyResult.ok) throw new Error('Failed to read body');
+    rawBody = rawBodyResult.text;
     body = JSON.parse(rawBody);
     requestedModel = body?.model;
   } catch {
@@ -564,8 +578,14 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Pre-estimate prompt tokens for fallback
-  const estimatedPromptTokens = estimatePromptTokens(body);
+  // Lazily estimate prompt tokens only if fallback estimation is actually needed
+  let cachedPromptTokens: number | null = null;
+  const getEstimatedPromptTokens = (): number => {
+    if (cachedPromptTokens === null) {
+      cachedPromptTokens = estimatePromptTokens(body);
+    }
+    return cachedPromptTokens;
+  };
 
     // 4. Relay the request
   try {
@@ -600,6 +620,7 @@ export async function POST(request: NextRequest) {
           (totalBytes) => {
             // Schedule usage recording in the background so slow D1/log writes
             // don't delay the client's stream close. See runAfterResponse.
+            const promptTokens = getEstimatedPromptTokens();
             const completionTokens = estimateCompletionTokensFromStreamBytes(totalBytes);
             const recordLatencyMs = Date.now() - startTime;
             const event = createUsageEvent({
@@ -607,13 +628,13 @@ export async function POST(request: NextRequest) {
               model: body.model,
               apiKeyHash: apiKey.hash,
               statusCode: 200,
-              promptTokens: estimatedPromptTokens,
+              promptTokens,
               completionTokens,
               latencyMs: recordLatencyMs,
               isStream: true,
             });
             runAfterResponse(async () => {
-              await batchRecorder.record(event);
+              await batchRecorder.record(event, usageStorage);
               await recordRequestLog({
                 traceId,
                 timestamp: new Date().toISOString(),
@@ -623,9 +644,9 @@ export async function POST(request: NextRequest) {
                 status: 'success',
                 httpStatus: 200,
                 latencyMs: recordLatencyMs,
-                promptTokens: estimatedPromptTokens,
+                promptTokens,
                 completionTokens,
-                totalTokens: estimatedPromptTokens + completionTokens,
+                totalTokens: promptTokens + completionTokens,
                 isStream: true,
               });
             });
@@ -653,10 +674,11 @@ export async function POST(request: NextRequest) {
             provider.name,
             body.model,
             startTime,
-            estimatedPromptTokens,
+            getEstimatedPromptTokens,
             traceId,
             abortUpstream,
-            afterStream
+            afterStream,
+            usageStorage
           )
         : wrapStreamWithUsageTracking(
             response.body,
@@ -664,10 +686,11 @@ export async function POST(request: NextRequest) {
             provider.name,
             body.model,
             startTime,
-            estimatedPromptTokens,
+            getEstimatedPromptTokens,
             traceId,
             abortUpstream,
-            afterStream
+            afterStream,
+            usageStorage
           );
       return new Response(wrappedBody, {
         status: response.status,
@@ -701,7 +724,7 @@ export async function POST(request: NextRequest) {
           // Fallback: if upstream doesn't return usage, estimate from response text
           if (!data.usage || (promptTokens === 0 && completionTokens === 0)) {
             const estimatedCompletion = estimateTokens(responseBody);
-            promptTokens = estimatedPromptTokens;
+            promptTokens = getEstimatedPromptTokens();
             completionTokens = estimatedCompletion;
             console.log(`[Usage] non-stream fallback estimation: prompt=${promptTokens}, completion=${completionTokens}, model=${body.model}`);
           }
@@ -716,23 +739,26 @@ export async function POST(request: NextRequest) {
             latencyMs,
             isStream: false,
           });
-          await batchRecorder.record(event);
-          if (process.env.VERCEL || process.env.VERCEL_ENV) {
-            runAfterResponse(() => batchRecorder.flushForServerlessAfter());
-          }
-          await recordRequestLog({
-            traceId,
-            timestamp: new Date().toISOString(),
-            apiKeyHash: apiKey.hash,
-            model: body.model,
-            provider: provider.name,
-            status: 'success',
-            httpStatus: response.status,
-            latencyMs,
-            promptTokens,
-            completionTokens,
-            totalTokens: promptTokens + completionTokens,
-            isStream: false,
+          const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+          runAfterResponse(async () => {
+            await batchRecorder.record(event, usageStorage);
+            if (onVercel) {
+              await batchRecorder.flushForServerlessAfter();
+            }
+            await recordRequestLog({
+              traceId,
+              timestamp: new Date().toISOString(),
+              apiKeyHash: apiKey.hash,
+              model: body.model,
+              provider: provider.name,
+              status: 'success',
+              httpStatus: response.status,
+              latencyMs,
+              promptTokens,
+              completionTokens,
+              totalTokens: promptTokens + completionTokens,
+              isStream: false,
+            });
           });
         } catch (e) {
           console.error('[Usage] non-stream track failed:', e);

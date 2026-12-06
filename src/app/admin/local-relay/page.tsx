@@ -81,9 +81,31 @@ export default function LocalRelayPage() {
 
   useEffect(() => {
     if (!adminKey) return;
-    fetchDevices(adminKey);
-    const interval = setInterval(() => fetchDevices(adminKey), 10000);
-    return () => clearInterval(interval);
+    let inFlight = false;
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const poll = async () => {
+      if (inFlight || document.visibilityState !== 'visible') return;
+      inFlight = true;
+      try {
+        await fetchDevices(adminKey);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void poll();
+    interval = setInterval(poll, 10000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (interval) clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [adminKey, fetchDevices]);
 
   const handleAuthSubmit = (e: FormEvent<HTMLFormElement>) => {
@@ -93,8 +115,11 @@ export default function LocalRelayPage() {
       setAuthError('Admin token is required.');
       return;
     }
-    setAdminKey(trimmed);
-    fetchDevices(trimmed);
+    if (trimmed === adminKey) {
+      void fetchDevices(trimmed);
+    } else {
+      setAdminKey(trimmed);
+    }
   };
 
   return (

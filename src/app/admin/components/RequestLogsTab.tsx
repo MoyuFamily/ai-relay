@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 
 // ── Types ──────────────────────────────────────────────────
 interface RequestLogEntry {
@@ -68,17 +68,19 @@ function mergeLogs(stored: RequestLogEntry[], incoming: RequestLogEntry[], maxEn
   return merged;
 }
 
+const REQUEST_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
 function formatRequestTime(timestamp: string): string {
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return '-';
-  return new Intl.DateTimeFormat(undefined, {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(date);
+  return REQUEST_TIME_FORMATTER.format(date);
 }
 
 // ── Component ──────────────────────────────────────────────
@@ -87,9 +89,9 @@ export default function RequestLogsTab({ t }: Props) {
   const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [providerFilter, setProviderFilter] = useState('');
-  const [maxEntries, setMaxEntries] = useState(getMaxEntries());
+  const [maxEntries, setMaxEntries] = useState(() => getMaxEntries());
   const [editingMax, setEditingMax] = useState(false);
-  const [maxInput, setMaxInput] = useState(String(maxEntries));
+  const [maxInput, setMaxInput] = useState(() => String(getMaxEntries()));
   const mountedRef = useRef(false);
 
   // Load from localStorage on mount
@@ -104,29 +106,26 @@ export default function RequestLogsTab({ t }: Props) {
       const cached = localStorage.getItem('airelay_admin_key');
       if (!cached) return;
 
-      // Enable capture for 5 minutes (on-demand logging when tab is open)
-      try {
-        await fetch('/api/admin/request-logs', {
+      const max = getMaxEntries();
+      const params = new URLSearchParams({ status: 'all', limit: String(max) });
+      // Enable capture and fetch existing logs in parallel instead of a sequential waterfall
+      const [, res] = await Promise.all([
+        fetch('/api/admin/request-logs', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${cached}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ action: 'enable_capture', ttl: 300 }),
-        });
-      } catch {
-        // Non-critical: if enable fails, we still fetch what's already logged
-      }
-
-      const params = new URLSearchParams({ status: 'all', limit: String(getMaxEntries()) });
-      const res = await fetch(`/api/admin/request-logs?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${cached}` },
-        cache: 'no-store',
-      });
+        }).catch(() => null),
+        fetch(`/api/admin/request-logs?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${cached}` },
+          cache: 'no-store',
+        }),
+      ]);
       if (!res.ok) return;
       const json = await res.json();
       const incoming: RequestLogEntry[] = json.items || [];
-      const max = getMaxEntries();
       const merged = mergeLogs(loadLogs(), incoming, max);
       saveLogs(merged);
       setItems(merged);
@@ -143,9 +142,14 @@ export default function RequestLogsTab({ t }: Props) {
   }, [fetchAndMerge]);
 
   // Apply filters
-  const filtered = items
-    .filter((item) => statusFilter === 'all' || item.status === statusFilter)
-    .filter((item) => !providerFilter.trim() || item.provider === providerFilter.trim());
+  const filtered = useMemo(() => {
+    const providerQuery = providerFilter.trim();
+    return items.filter(
+      (item) =>
+        (statusFilter === 'all' || item.status === statusFilter) &&
+        (!providerQuery || item.provider === providerQuery)
+    );
+  }, [items, statusFilter, providerFilter]);
 
   // Save max entries config
   const handleSaveMax = () => {
