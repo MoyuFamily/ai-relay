@@ -31,17 +31,38 @@ const versionOverride =
     : null;
 const pkgVersion = versionOverride || rootPkg.version;
 
-const esbuildBin = path.join(
-  rootDir,
-  'node_modules',
-  '.bin',
-  isWindows ? 'esbuild.cmd' : 'esbuild'
-);
+function resolveEsbuild() {
+  const directBin = path.join(
+    rootDir,
+    'node_modules',
+    '.bin',
+    isWindows ? 'esbuild.cmd' : 'esbuild'
+  );
+  if (fs.existsSync(directBin)) {
+    return { cmd: directBin, prefixArgs: [] };
+  }
 
-if (!fs.existsSync(esbuildBin)) {
-  console.error('esbuild binary not found in node_modules/.bin/esbuild');
+  // Fallback for strict pnpm CI installs where esbuild is a transitive dep
+  const pnpmDir = path.join(rootDir, 'node_modules', '.pnpm');
+  if (fs.existsSync(pnpmDir)) {
+    const candidates = fs
+      .readdirSync(pnpmDir)
+      .filter((entry) => entry.startsWith('esbuild@'))
+      .sort()
+      .reverse();
+    for (const entry of candidates) {
+      const jsBin = path.join(pnpmDir, entry, 'node_modules', 'esbuild', 'bin', 'esbuild');
+      if (fs.existsSync(jsBin)) {
+        return { cmd: process.execPath, prefixArgs: [jsBin] };
+      }
+    }
+  }
+
+  console.error('esbuild binary not found in node_modules/.bin/esbuild or node_modules/.pnpm');
   process.exit(1);
 }
+
+const esbuild = resolveEsbuild();
 
 fs.rmSync(outRoot, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
@@ -52,8 +73,9 @@ fs.mkdirSync(binDir, { recursive: true });
 // storage adapters (Postgres/Drizzle, Vercel KV, Next/Cloudflare) stay external
 // because they are only behind lazy dynamic imports unused by local CLI mode.
 const result = spawnSync(
-  esbuildBin,
+  esbuild.cmd,
   [
+    ...esbuild.prefixArgs,
     path.join(rootDir, 'cli', 'index.ts'),
     '--bundle',
     '--splitting',
@@ -114,15 +136,25 @@ const cliPkg = {
   keywords: [
     'ai',
     'llm',
+    'ai-gateway',
     'api-gateway',
     'llm-gateway',
+    'llm-router',
     'openai',
+    'openai-proxy',
     'anthropic',
+    'anthropic-proxy',
+    'claude',
     'claude-code',
     'codex',
+    'cursor',
     'deepseek',
     'gemini',
     'openrouter',
+    'key-rotation',
+    'failover',
+    'self-hosted',
+    'cloudflare-workers',
     'proxy',
     'relay',
     'cli',

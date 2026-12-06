@@ -76,7 +76,8 @@ try {
 
 // 3. Publish to npm (supports NPM_TOKEN / NODE_AUTH_TOKEN, OIDC in CI, or local `npm login`)
 console.log(`\n▶ Step 3/3: ${dryRun ? 'Dry-run publishing' : 'Publishing'} airelay to npm...`);
-const token = (process.env.NPM_TOKEN || process.env.NODE_AUTH_TOKEN || '').trim();
+const rawToken = (process.env.NPM_TOKEN || process.env.NODE_AUTH_TOKEN || '').trim();
+const token = rawToken && rawToken !== 'XXXXX-XXXXX-XXXXX-XXXXX' ? rawToken : '';
 let tempNpmrc = null;
 
 try {
