@@ -6,6 +6,9 @@ import { Command } from 'commander';
 import * as os from 'os';
 import pkg from '../package.json';
 
+declare const __AIRELAY_VERSION__: string | undefined;
+const CLI_VERSION = typeof __AIRELAY_VERSION__ !== 'undefined' ? __AIRELAY_VERSION__ : pkg.version;
+
 const SUPPORTED_AGENTS = ['codex', 'claude-code'] as const;
 
 function normalizeAgentName(agent: string): (typeof SUPPORTED_AGENTS)[number] | null {
@@ -19,7 +22,7 @@ const program = new Command();
 
 program
   .name('airelay')
-  .version(pkg.version)
+  .version(CLI_VERSION)
   .description('AI Relay Local Runtime CLI')
   .addHelpText(
     'after',
