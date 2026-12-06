@@ -94,7 +94,12 @@ export async function POST(request: NextRequest, { params }: { params: Params })
   }
 
   const allProviders = await getAllProviders(true);
-  const provider = allProviders[providerName] ?? body.providerConfig;
+  const existingProvider = allProviders[providerName];
+  const provider = existingProvider
+    ? (existingProvider.isCustom && body.providerConfig?.name === providerName
+        ? { ...existingProvider, ...body.providerConfig }
+        : existingProvider)
+    : body.providerConfig;
   if (!provider || provider.name !== providerName) {
     return Response.json(
       { error: { message: `Unknown provider: ${providerName}`, code: 404 } },

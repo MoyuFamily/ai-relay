@@ -9,6 +9,12 @@ import { adminApiUrl } from './lib/api-url';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { AdminData, ProviderFallbacks } from './types';
 import { buildImportedProviderConfig, parseProviderImportLink } from './provider-import';
+import { useOptionalToast } from '../components/Toast';
+
+export interface KeyTestResult {
+  status: 'success' | 'error';
+  message: string;
+}
 
 export function useAdminHandlers(apiKey: string, t: any) {
   const [data, setData] = useState<AdminData | null>(null);
@@ -25,12 +31,15 @@ export function useAdminHandlers(apiKey: string, t: any) {
   const [configMessage, setConfigMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [testingHash, setTestingHash] = useState<string | null>(null);
   const [testingInput, setTestingInput] = useState<boolean>(false);
+  const [keyTestResults, setKeyTestResults] = useState<Record<string, KeyTestResult>>({});
   const [activeFallbacks, setActiveFallbacks] = useState<string[]>([]);
   const [selectedFallbackToAdd, setSelectedFallbackToAdd] = useState('');
 
   // Custom provider modal states
   const [customProviderModalOpen, setCustomProviderModalOpen] = useState(false);
   const [editingCustomProvider, setEditingCustomProvider] = useState<any>(null);
+  const [initialTemplateId, setInitialTemplateId] = useState<string | null>(null);
+  const { showToast } = useOptionalToast();
 
   // Use a ref for t so callbacks don't re-create when translations change
   const tRef = useRef(t);
@@ -127,6 +136,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
   }, [apiKey]);
 
   useEffect(() => {
+    setKeyTestResults({});
     if (selectedProvider && authenticated) {
       fetchProviderConfig(selectedProvider);
     } else {
@@ -135,8 +145,8 @@ export function useAdminHandlers(apiKey: string, t: any) {
     }
   }, [selectedProvider, authenticated, fetchProviderConfig]);
 
-  const handleAddKey = useCallback(async () => {
-    if (!selectedProvider || !newKeyInput.trim()) return;
+  const handleAddKey = useCallback(async (): Promise<boolean> => {
+    if (!selectedProvider || !newKeyInput.trim()) return false;
     const inputKeys = newKeyInput.split(/\r?\n/).map((key) => key.trim()).filter(Boolean);
     const inputCount = inputKeys.length;
     setOperationLoading(true);
@@ -161,24 +171,30 @@ export function useAdminHandlers(apiKey: string, t: any) {
           .replace('{added}', String(addedCount))
           .replace('{duplicates}', String(duplicateCount))
           .replace('{total}', String(resData.totalCount ?? ''))
-        : t.msgKeyAdded;
+        : (duplicateCount > 0 && addedCount === 0
+            ? (t.msgKeyAlreadyExists || resData.message || t.msgKeyAdded)
+            : t.msgKeyAdded);
       setNewKeyInput('');
-      setConfigMessage({ text: batchMessage, type: 'success' });
-      if (inputCount > 1) {
-        alert(batchMessage);
-      }
       await fetchProviderConfig(selectedProvider);
       await fetchData(true);
+      setConfigMessage({ text: batchMessage, type: 'success' });
+      showToast(batchMessage, 'success');
+      return true;
     } catch (e) {
-      setConfigMessage({ text: e instanceof Error ? e.message : t.alertAddFailed, type: 'error' });
+      const errMsg = e instanceof Error ? e.message : t.alertAddFailed;
+      setConfigMessage({ text: errMsg, type: 'error' });
+      showToast(errMsg, 'error');
+      return false;
     } finally {
       setOperationLoading(false);
     }
-  }, [selectedProvider, newKeyInput, apiKey, t, fetchProviderConfig, fetchData]);
+  }, [selectedProvider, newKeyInput, apiKey, t, fetchProviderConfig, fetchData, showToast]);
 
-  const handleDeleteKeyGeneral = useCallback(async (providerId: string, hash: string) => {
-    const confirmMsg = t.confirmDeleteKey;
-    if (!confirm(confirmMsg)) return;
+  const handleDeleteKeyGeneral = useCallback(async (providerId: string, hash: string, skipConfirm = false) => {
+    if (!skipConfirm) {
+      const confirmMsg = t.confirmDeleteKey;
+      if (!confirm(confirmMsg)) return;
+    }
     setOperationLoading(true);
     setConfigMessage(null);
     try {
@@ -195,20 +211,28 @@ export function useAdminHandlers(apiKey: string, t: any) {
         throw new Error(resData.error?.message || 'Failed to delete key');
       }
 
+      setKeyTestResults((prev) => {
+        if (!prev[hash]) return prev;
+        const next = { ...prev };
+        delete next[hash];
+        return next;
+      });
+
       if (selectedProvider === providerId) {
         await fetchProviderConfig(providerId);
       }
 
       await fetchData(true);
       setConfigMessage({ text: t.msgKeyDeleted, type: 'success' });
+      showToast(t.msgKeyDeleted, 'success');
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : t.alertDeleteFailed;
       setConfigMessage({ text: errMsg, type: 'error' });
-      alert(errMsg);
+      showToast(errMsg, 'error');
     } finally {
       setOperationLoading(false);
     }
-  }, [apiKey, t, selectedProvider, fetchProviderConfig, fetchData]);
+  }, [apiKey, t, selectedProvider, fetchProviderConfig, fetchData, showToast]);
 
   const handleTestKeyGeneral = useCallback(async (providerId: string, hash: string, model?: string) => {
     setTestingHash(hash);
@@ -226,21 +250,37 @@ export function useAdminHandlers(apiKey: string, t: any) {
         throw new Error(resData.error?.message || t.alertVerificationRequestFailed);
       }
       if (resData.valid) {
-        alert(t.alertTestSuccess);
+        setKeyTestResults((prev) => ({
+          ...prev,
+          [hash]: { status: 'success', message: t.btnTestSuccess },
+        }));
+        showToast(t.alertTestSuccess, 'success');
       } else {
         const details = resData.error ? `: ${resData.error}` : '';
-        alert(`${t.alertTestFailed}${details} (Status: ${resData.status || 'unknown'})`);
+        const statusPart = resData.status ? ` (${resData.status})` : '';
+        const failMsg = `${t.alertTestFailed}${details}${statusPart}`;
+        setKeyTestResults((prev) => ({
+          ...prev,
+          [hash]: { status: 'error', message: resData.error || `${t.btnTestFailed}${statusPart}` },
+        }));
+        showToast(failMsg, 'error', 6000);
       }
     } catch (e) {
-      alert(e instanceof Error ? e.message : t.alertTestError);
+      const errMsg = e instanceof Error ? e.message : t.alertTestError;
+      setKeyTestResults((prev) => ({
+        ...prev,
+        [hash]: { status: 'error', message: errMsg },
+      }));
+      showToast(errMsg, 'error', 6000);
     } finally {
       setTestingHash(null);
     }
-  }, [apiKey, t]);
+  }, [apiKey, t, showToast]);
 
-  const handleTestInputKey = useCallback(async (model?: string) => {
-    if (!selectedProvider || !newKeyInput.trim()) return;
+  const handleTestInputKey = useCallback(async (model?: string): Promise<{ valid: boolean; error?: string }> => {
+    if (!selectedProvider || !newKeyInput.trim()) return { valid: false };
     setTestingInput(true);
+    setConfigMessage(null);
     try {
       const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/keys/test`), {
         method: 'POST',
@@ -255,22 +295,31 @@ export function useAdminHandlers(apiKey: string, t: any) {
         throw new Error(resData.error?.message || t.alertVerificationRequestFailed);
       }
       if (resData.valid) {
-        alert(t.alertTestSuccess);
+        setConfigMessage({ text: t.alertTestSuccess, type: 'success' });
+        showToast(t.alertTestSuccess, 'success');
+        return { valid: true };
       } else {
         const details = resData.error ? `: ${resData.error}` : '';
-        alert(`${t.alertTestFailed}${details} (Status: ${resData.status || 'unknown'})`);
+        const statusPart = resData.status ? ` (Status: ${resData.status})` : '';
+        const failMsg = `${t.alertTestFailed}${details}${statusPart}`;
+        setConfigMessage({ text: failMsg, type: 'error' });
+        showToast(failMsg, 'error', 6000);
+        return { valid: false, error: failMsg };
       }
     } catch (e) {
-      alert(e instanceof Error ? e.message : t.alertTestError);
+      const errMsg = e instanceof Error ? e.message : t.alertTestError;
+      setConfigMessage({ text: errMsg, type: 'error' });
+      showToast(errMsg, 'error', 6000);
+      return { valid: false, error: errMsg };
     } finally {
       setTestingInput(false);
     }
-  }, [selectedProvider, newKeyInput, apiKey, t]);
+  }, [selectedProvider, newKeyInput, apiKey, t, showToast]);
 
-  const handleTestAndAddKey = useCallback(async (model?: string) => {
-    if (!selectedProvider || !newKeyInput.trim()) return;
+  const handleTestAndAddKey = useCallback(async (model?: string): Promise<{ ok: boolean; testFailed?: boolean; error?: string }> => {
+    if (!selectedProvider || !newKeyInput.trim()) return { ok: false };
     const inputKeys = newKeyInput.split(/\r?\n/).map((key) => key.trim()).filter(Boolean);
-    if (inputKeys.length !== 1) return;
+    if (inputKeys.length !== 1) return { ok: false };
     setTestingInput(true);
     setConfigMessage(null);
     try {
@@ -285,12 +334,15 @@ export function useAdminHandlers(apiKey: string, t: any) {
       });
       const testData = await testRes.json();
       if (!testRes.ok) {
-        throw new Error(testData.error?.message || t.alertVerificationRequestFailed);
+        const errMsg = testData.error?.message || t.alertVerificationRequestFailed;
+        setConfigMessage({ text: errMsg, type: 'error' });
+        return { ok: false, testFailed: true, error: errMsg };
       }
       if (!testData.valid) {
         const details = testData.error ? `: ${testData.error}` : '';
-        setConfigMessage({ text: `${t.alertTestFailed}${details}`, type: 'error' });
-        return;
+        const failMsg = `${t.alertTestFailed}${details}`;
+        setConfigMessage({ text: failMsg, type: 'error' });
+        return { ok: false, testFailed: true, error: failMsg };
       }
       // Step 2: Add
       setTestingInput(false);
@@ -308,16 +360,20 @@ export function useAdminHandlers(apiKey: string, t: any) {
         throw new Error(addData.error?.message || t.alertAddFailed);
       }
       setNewKeyInput('');
-      setConfigMessage({ text: t.msgKeyAdded, type: 'success' });
       await fetchProviderConfig(selectedProvider);
       await fetchData(true);
+      setConfigMessage({ text: t.msgKeyAdded, type: 'success' });
+      showToast(t.msgKeyAdded, 'success');
+      return { ok: true };
     } catch (e) {
-      setConfigMessage({ text: e instanceof Error ? e.message : t.alertTestError, type: 'error' });
+      const errMsg = e instanceof Error ? e.message : t.alertTestError;
+      setConfigMessage({ text: errMsg, type: 'error' });
+      return { ok: false, testFailed: true, error: errMsg };
     } finally {
       setTestingInput(false);
       setOperationLoading(false);
     }
-  }, [selectedProvider, newKeyInput, apiKey, t, fetchProviderConfig, fetchData]);
+  }, [selectedProvider, newKeyInput, apiKey, t, fetchProviderConfig, fetchData, showToast]);
 
   const handleSaveFallbacks = useCallback(async (newChain: string[]) => {
     if (!selectedProvider) return;
@@ -431,6 +487,11 @@ export function useAdminHandlers(apiKey: string, t: any) {
     if (!res.ok) {
       throw new Error(resData.error?.message || t.alertVerificationRequestFailed);
     }
+    if (resData.valid === false) {
+      const details = resData.error ? `: ${resData.error}` : '';
+      const statusPart = resData.status ? ` (${resData.status})` : '';
+      throw new Error(`${t.alertTestFailed}${details}${statusPart}`);
+    }
     return resData;
   }, [apiKey, t]);
 
@@ -453,43 +514,58 @@ export function useAdminHandlers(apiKey: string, t: any) {
   const handleSaveCustomProvider = useCallback(async (provider: any) => {
     setOperationLoading(true);
     try {
-      const { apiKey: apiKeyValue, ...providerConfig } = provider;
-      const res = await fetch(adminApiUrl('/api/admin/providers'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(providerConfig),
-      });
-      const resData = await res.json();
-      if (!res.ok) {
-        throw new Error(resData.error?.message || 'Failed to save custom provider');
+      const { apiKey: apiKeyValue, addKeyOnlyToExisting, ...providerConfig } = provider;
+
+      // When onboarding a built-in provider without customizing its endpoint/models,
+      // only attach the API key(s) so built-in curated model lists stay intact.
+      if (!addKeyOnlyToExisting) {
+        const res = await fetch(adminApiUrl('/api/admin/providers'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(providerConfig),
+        });
+        const resData = await res.json();
+        if (!res.ok) {
+          throw new Error(resData.error?.message || 'Failed to save custom provider');
+        }
       }
+
       if (typeof apiKeyValue === 'string' && apiKeyValue.trim()) {
+        const parsedKeys = apiKeyValue.split(/\r?\n/).map((k) => k.trim()).filter(Boolean);
         const keyRes = await fetch(adminApiUrl(`/api/admin/providers/${providerConfig.name}/keys`), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify({ key: apiKeyValue.trim() }),
+          body: JSON.stringify(parsedKeys.length > 1 ? { keys: parsedKeys } : { key: parsedKeys[0] }),
         });
         const keyData = await keyRes.json();
         if (!keyRes.ok) {
           throw new Error(keyData.error?.message || 'Provider saved, but failed to save API key');
         }
       }
-      alert(t.msgProviderSaved);
+
+      const successText = addKeyOnlyToExisting ? t.msgKeyAdded : t.msgProviderSaved;
       setCustomProviderModalOpen(false);
       setEditingCustomProvider(null);
+      setInitialTemplateId(null);
+      setSelectedProvider(providerConfig.name);
       await fetchData(true);
+      await fetchProviderConfig(providerConfig.name);
+      setConfigMessage({ text: successText, type: 'success' });
+      showToast(successText, 'success');
     } catch (e: any) {
-      alert(e.message || t.alertSaveProviderFailed);
+      const errMsg = e?.message || t.alertSaveProviderFailed;
+      showToast(errMsg, 'error', 6000);
+      throw new Error(errMsg);
     } finally {
       setOperationLoading(false);
     }
-  }, [apiKey, t, fetchData]);
+  }, [apiKey, t, fetchData, fetchProviderConfig, showToast]);
 
   const handleImportProviderLink = useCallback(async (link: string): Promise<boolean> => {
     setOperationLoading(true);
@@ -551,19 +627,21 @@ export function useAdminHandlers(apiKey: string, t: any) {
       const successTemplate = tRef.current.msgProviderImportReady || 'Provider form filled: {provider}. Models: {count}. Review and save to add it.';
       const text = successTemplate.replace('{provider}', providerConfig.displayName).replace('{count}', String(discoveredModels.length));
       setConfigMessage({ text, type: 'success' });
+      showToast(text, 'success');
       return true;
     } catch (e) {
       const messageKey = e instanceof Error ? e.message : 'import-provider-failed';
       const mapped = tRef.current.providerImportErrors?.[messageKey] || (e instanceof Error ? e.message : tRef.current.alertSaveProviderFailed);
       setConfigMessage({ text: mapped, type: 'error' });
+      showToast(mapped, 'error', 6000);
       return false;
     } finally {
       setOperationLoading(false);
     }
-  }, [apiKey, data?.providers]);
+  }, [apiKey, data?.providers, showToast]);
 
-  const handleDeleteCustomProvider = useCallback(async (name: string) => {
-    if (!confirm(t.deleteCustomProviderConfirm)) return;
+  const handleDeleteCustomProvider = useCallback(async (name: string, skipConfirm = false) => {
+    if (!skipConfirm && !confirm(t.deleteCustomProviderConfirm)) return;
     setOperationLoading(true);
     try {
       const res = await fetch(adminApiUrl('/api/admin/providers'), {
@@ -578,15 +656,18 @@ export function useAdminHandlers(apiKey: string, t: any) {
       if (!res.ok) {
         throw new Error(resData.error?.message || 'Failed to delete custom provider');
       }
-      alert(t.msgProviderDeleted);
       setSelectedProvider(null);
       await fetchData(true);
+      setConfigMessage({ text: t.msgProviderDeleted, type: 'success' });
+      showToast(t.msgProviderDeleted, 'success');
     } catch (e: any) {
-      alert(e.message || t.alertDeleteProviderFailed);
+      const errMsg = e?.message || t.alertDeleteProviderFailed;
+      setConfigMessage({ text: errMsg, type: 'error' });
+      showToast(errMsg, 'error', 6000);
     } finally {
       setOperationLoading(false);
     }
-  }, [apiKey, t, fetchData]);
+  }, [apiKey, t, fetchData, showToast]);
 
   return {
     // Core state
@@ -602,12 +683,14 @@ export function useAdminHandlers(apiKey: string, t: any) {
     operationLoading,
     configMessage, setConfigMessage,
     testingHash, testingInput,
+    keyTestResults,
     activeFallbacks, setActiveFallbacks,
     selectedFallbackToAdd, setSelectedFallbackToAdd,
 
     // Custom provider modal
     customProviderModalOpen, setCustomProviderModalOpen,
     editingCustomProvider, setEditingCustomProvider,
+    initialTemplateId, setInitialTemplateId,
 
     // Actions
     fetchData,

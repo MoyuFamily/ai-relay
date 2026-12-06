@@ -9,6 +9,7 @@ import { NextRequest } from 'next/server';
 import { getAllProviders } from '@/lib/providers';
 import { getModelAliasConfig } from '@/lib/admin/admin-config';
 import { getKeyPoolStats, initAllKeyPools, validateAuth } from '@/lib/relay';
+import { inferModelMetadata } from '@/lib/providers/model-metadata';
 import type { ModelInfo } from '@/lib/providers/types';
 
 export const runtime = 'nodejs';
@@ -40,12 +41,13 @@ async function getAllModels(): Promise<Array<ModelInfo & { owned_by: string; con
         });
       }
     } else {
-      // Fallback: generate placeholder models from prefixes
+      // Fallback: generate placeholder models from prefixes with inferred metadata
       for (const prefix of config.modelPrefixes) {
-        models.push({
-          id: `${prefix}default`,
+        const inferred = inferModelMetadata(`${prefix}default`, {
           displayName: `${config.displayName} (${prefix}*)`,
-          contextWindow: 128000,
+        });
+        models.push({
+          ...inferred,
           owned_by: providerId,
           configured: configured && hasKeys,
         });

@@ -8,6 +8,7 @@ import { requireAdminAuth, getManagedKeys, tryDecodeBase64 } from '@/lib/admin';
 import { hashKey } from '@/lib/relay';
 import { getAllProviders } from '@/lib/providers';
 import { buildHeaders } from '@/lib/relay/transform';
+import { inferModelMetadata } from '@/lib/providers/model-metadata';
 import type { ModelInfo, ProviderConfig } from '@/lib/providers/types';
 
 export const runtime = 'nodejs';
@@ -38,16 +39,7 @@ function getModelsUrl(provider: ProviderConfig): string {
 function normalizeModel(raw: any): ModelInfo | null {
   const id = typeof raw === 'string' ? raw : raw?.id;
   if (!id || typeof id !== 'string') return null;
-  return {
-    id,
-    displayName: typeof raw?.displayName === 'string' ? raw.displayName : id,
-    contextWindow: Number(raw?.contextWindow || raw?.context_window || raw?.context_length || 128000),
-    maxOutput: Number(raw?.maxOutput || raw?.max_output || raw?.max_tokens || 4096),
-    supportsStream: raw?.supportsStream ?? raw?.supports_stream ?? true,
-    supportsVision: raw?.supportsVision ?? raw?.supports_vision ?? false,
-    supportsTools: raw?.supportsTools ?? raw?.supports_tools ?? false,
-    pricing: raw?.pricing || { input: 0, output: 0 },
-  };
+  return inferModelMetadata(id, typeof raw === 'object' && raw !== null ? raw : undefined);
 }
 
 function extractModels(payload: any): ModelInfo[] {
