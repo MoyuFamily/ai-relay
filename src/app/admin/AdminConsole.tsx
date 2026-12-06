@@ -87,10 +87,12 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
     operationLoading,
     configMessage, setConfigMessage,
     testingHash, testingInput,
+    keyTestResults,
     activeFallbacks, setActiveFallbacks,
     selectedFallbackToAdd, setSelectedFallbackToAdd,
     customProviderModalOpen, setCustomProviderModalOpen,
     editingCustomProvider, setEditingCustomProvider,
+    initialTemplateId, setInitialTemplateId,
     fetchData,
     handleAddKey,
     handleDeleteKeyGeneral,
@@ -982,6 +984,12 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
               if (providerId) setSelectedProvider(providerId);
               setActiveTab('keys');
             }}
+            onQuickAddProvider={(templateId) => {
+              setEditingCustomProvider(null);
+              setInitialTemplateId(templateId || null);
+              setActiveTab('keys');
+              setCustomProviderModalOpen(true);
+            }}
           />
         )}
         {activeTab === 'overview' && (
@@ -1014,6 +1022,7 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
             setConfigMessage={setConfigMessage}
             testingHash={testingHash}
             testingInput={testingInput}
+            keyTestResults={keyTestResults}
             activeFallbacks={activeFallbacks}
             setActiveFallbacks={setActiveFallbacks}
             selectedFallbackToAdd={selectedFallbackToAdd}
@@ -1029,6 +1038,8 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
             setCustomProviderModalOpen={setCustomProviderModalOpen}
             editingCustomProvider={editingCustomProvider}
             setEditingCustomProvider={setEditingCustomProvider}
+            initialTemplateId={initialTemplateId}
+            setInitialTemplateId={setInitialTemplateId}
             onSaveCustomProvider={handleSaveCustomProvider}
             onTestCustomProvider={handleTestCustomProvider}
             onFetchProviderModels={handleFetchProviderModels}

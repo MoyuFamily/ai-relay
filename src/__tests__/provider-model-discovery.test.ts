@@ -240,4 +240,78 @@ describe('admin provider upstream model discovery', () => {
     const json = await res.json();
     expect(json.error.message).toContain('Upstream models fetch failed: fetch failed');
   });
+
+  it('automatically infers context window, max output, and capabilities for discovered models while respecting explicit upstream values', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      object: 'list',
+      data: [
+        { id: 'anthropic/claude-sonnet-5-5' },
+        { id: 'gemini-4-neon' },
+        { id: 'deepseek-v4-pro' },
+        { id: 'qwen-vl-max' },
+        { id: 'text-embedding-3-large' },
+        { id: 'my-custom-llm', context_length: 65536, max_tokens: 8192 },
+        { id: 'unknown-chat-model' },
+      ],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { POST } = await import('../app/api/admin/providers/models/route');
+    const res = await POST(req({
+      providerConfig: {
+        name: 'smart_relay',
+        displayName: 'Smart Relay',
+        baseUrl: 'https://relay.example.com/v1',
+        headerFormat: 'openai',
+        modelPrefixes: ['claude-', 'gemini-'],
+        envKeyField: 'SMART_RELAY_KEYS',
+      },
+      key: 'sk-test-key',
+    }));
+
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    const byId = Object.fromEntries(json.models.map((m: any) => [m.id, m]));
+
+    expect(byId['anthropic/claude-sonnet-5-5']).toMatchObject({
+      contextWindow: 1_000_000,
+      maxOutput: 128_000,
+      supportsVision: true,
+      supportsTools: true,
+    });
+    expect(byId['gemini-4-neon']).toMatchObject({
+      contextWindow: 1_000_000,
+      maxOutput: 65_536,
+      supportsVision: true,
+      supportsTools: true,
+    });
+    expect(byId['deepseek-v4-pro']).toMatchObject({
+      contextWindow: 1_048_576,
+      maxOutput: 128_000,
+      supportsVision: false,
+      supportsTools: true,
+    });
+    expect(byId['qwen-vl-max']).toMatchObject({
+      contextWindow: 131_072,
+      maxOutput: 16_384,
+      supportsVision: true,
+      supportsTools: true,
+    });
+    expect(byId['text-embedding-3-large']).toMatchObject({
+      contextWindow: 8192,
+      supportsStream: false,
+      supportsVision: false,
+      supportsTools: false,
+    });
+    expect(byId['my-custom-llm']).toMatchObject({
+      contextWindow: 65_536,
+      maxOutput: 8192,
+    });
+    expect(byId['unknown-chat-model']).toMatchObject({
+      contextWindow: 128_000,
+      maxOutput: 16_384,
+      supportsStream: true,
+      supportsTools: true,
+    });
+  });
 });

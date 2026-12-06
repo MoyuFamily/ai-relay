@@ -35,6 +35,11 @@ export function useToast(): ToastContextValue {
   return ctx;
 }
 
+export function useOptionalToast(): ToastContextValue {
+  const ctx = useContext(ToastContext);
+  return ctx ?? { showToast: () => {} };
+}
+
 const SEVERITY_STYLES: Record<ToastSeverity, { border: string; bg: string; icon: string }> = {
   error: { border: '#ef4444', bg: '#1a0a0a', icon: '✕' },
   warning: { border: '#f59e0b', bg: '#1a1500', icon: '⚠' },

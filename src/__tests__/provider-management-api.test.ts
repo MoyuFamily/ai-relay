@@ -114,4 +114,88 @@ describe('admin custom provider management API', () => {
       userAgent: 'Mozilla/5.0',
     });
   });
+
+  it('allows local Ollama HTTP base URLs while rejecting public plain HTTP base URLs', async () => {
+    const saveCustomProvider = vi.fn(async () => undefined);
+    vi.doMock('@/lib/admin', () => ({
+      requireAdminAuth: vi.fn(() => null),
+      saveCustomProvider,
+      deleteCustomProvider: vi.fn(),
+    }));
+    vi.doMock('@/lib/providers', () => ({
+      clearProvidersCache: vi.fn(),
+    }));
+
+    const { POST } = await import('../app/api/admin/providers/route');
+
+    const localRes = await POST(req({
+      name: 'ollama',
+      displayName: 'Ollama Local',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      headerFormat: 'openai',
+      modelPrefixes: ['llama', 'qwen'],
+      models: [],
+    }));
+    expect(localRes.status).toBe(200);
+    expect(saveCustomProvider).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+    }));
+
+    const publicHttpRes = await POST(req({
+      name: 'insecure_remote',
+      displayName: 'Insecure Remote',
+      baseUrl: 'http://api.openai.com/v1',
+      headerFormat: 'openai',
+      modelPrefixes: ['gpt-'],
+      models: [],
+    }));
+    expect(publicHttpRes.status).toBe(400);
+  });
+
+  it('auto-enriches minimal model entries when saving a custom provider', async () => {
+    const saveCustomProvider = vi.fn(async () => undefined);
+    vi.doMock('@/lib/admin', () => ({
+      requireAdminAuth: vi.fn(() => null),
+      saveCustomProvider,
+      deleteCustomProvider: vi.fn(),
+    }));
+    vi.doMock('@/lib/providers', () => ({
+      clearProvidersCache: vi.fn(),
+    }));
+
+    const { POST } = await import('../app/api/admin/providers/route');
+    const res = await POST(req({
+      name: 'my_relay',
+      displayName: 'My Relay',
+      baseUrl: 'https://relay.example.com/v1',
+      headerFormat: 'openai',
+      modelPrefixes: ['claude-', 'custom-'],
+      models: [
+        { id: 'claude-sonnet-5-5' },
+        { id: 'custom-chat-v1', displayName: 'Custom Chat' },
+      ],
+    }));
+
+    expect(res.status).toBe(200);
+    expect(saveCustomProvider).toHaveBeenCalledWith(expect.objectContaining({
+      models: [
+        expect.objectContaining({
+          id: 'claude-sonnet-5-5',
+          contextWindow: 1_000_000,
+          maxOutput: 128_000,
+          supportsVision: true,
+          supportsTools: true,
+        }),
+        expect.objectContaining({
+          id: 'custom-chat-v1',
+          displayName: 'Custom Chat',
+          contextWindow: 128_000,
+          maxOutput: 16_384,
+          supportsStream: true,
+          supportsTools: true,
+        }),
+      ],
+    }));
+  });
 });

@@ -6,6 +6,8 @@
 import { NextRequest } from 'next/server';
 import { requireAdminAuth, saveCustomProvider, deleteCustomProvider } from '@/lib/admin';
 import { clearProvidersCache } from '@/lib/providers';
+import { inferModelMetadata } from '@/lib/providers/model-metadata';
+import { isAllowedProviderBaseUrl } from '@/lib/providers/url-validation';
 
 export const runtime = 'nodejs';
 
@@ -41,9 +43,9 @@ export async function POST(request: NextRequest) {
       { status: 400 }
     );
   }
-  if (!baseUrl || typeof baseUrl !== 'string' || !baseUrl.startsWith('https://')) {
+  if (!baseUrl || typeof baseUrl !== 'string' || !isAllowedProviderBaseUrl(baseUrl)) {
     return Response.json(
-      { error: { message: 'Base URL is required and must start with https://', code: 400 } },
+      { error: { message: 'Base URL is required and must use https:// (or local/LAN http:// for Ollama/LM Studio)', code: 400 } },
       { status: 400 }
     );
   }
@@ -60,6 +62,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const normalizedModels = Array.isArray(models)
+    ? models
+        .filter((m: any) => m && typeof m.id === 'string' && m.id.trim().length > 0)
+        .map((m: any) => inferModelMetadata(m.id, m))
+    : [];
+
   const providerConfig = {
     name,
     displayName,
@@ -69,7 +77,7 @@ export async function POST(request: NextRequest) {
     envKeyField: body.envKeyField || `${name.toUpperCase()}_KEYS`,
     envBaseUrlField: body.envBaseUrlField || undefined,
     userAgent: typeof body.userAgent === 'string' && body.userAgent.trim() ? body.userAgent.trim() : undefined,
-    models: Array.isArray(models) ? models : [],
+    models: normalizedModels,
     isCustom: true,
   };
 

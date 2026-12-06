@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import type { AdminData } from '../types';
 import CcSwitchImportButton from './CcSwitchImportButton';
 
@@ -10,6 +10,7 @@ interface ProviderTableProps {
   setSelectedProvider: (providerId: string | null) => void;
   setEditingCustomProvider: (val: any) => void;
   setCustomProviderModalOpen: (val: boolean) => void;
+  onOpenQuickAdd?: (templateId?: string) => void;
   onImportProviderLink?: (link: string) => Promise<boolean>;
   operationLoading?: boolean;
   apiKey: string;
@@ -35,19 +36,19 @@ export function getProviderStatusView(provider: { configured: boolean; available
 
 const statusStyles: Record<ProviderStatusTone, { backgroundColor: string; color: string; border: string }> = {
   healthy: {
-    backgroundColor: 'rgba(16, 185, 129, 0.15)',
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
     color: '#34d399',
-    border: '1px solid rgba(16, 185, 129, 0.2)',
+    border: '1px solid rgba(16, 185, 129, 0.25)',
   },
   degraded: {
-    backgroundColor: 'rgba(245, 158, 11, 0.13)',
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
     color: '#fbbf24',
-    border: '1px solid rgba(245, 158, 11, 0.24)',
+    border: '1px solid rgba(245, 158, 11, 0.25)',
   },
   down: {
-    backgroundColor: 'rgba(239, 68, 68, 0.15)',
-    color: '#fca5a5',
-    border: '1px solid rgba(239, 68, 68, 0.2)',
+    backgroundColor: 'rgba(148, 163, 184, 0.1)',
+    color: '#94a3b8',
+    border: '1px solid rgba(148, 163, 184, 0.2)',
   },
 };
 
@@ -57,15 +58,25 @@ export default function ProviderTable({
   setSelectedProvider,
   setEditingCustomProvider,
   setCustomProviderModalOpen,
+  onOpenQuickAdd,
   onImportProviderLink,
   operationLoading,
   apiKey,
   lang,
   t,
 }: ProviderTableProps) {
+  const isZh = lang === 'zh';
   const [showImportInput, setShowImportInput] = useState(false);
   const [importLinkValue, setImportLinkValue] = useState('');
   const [importing, setImporting] = useState(false);
+
+  const sortedProviders = useMemo(() => {
+    return [...data.providers].sort((a, b) => {
+      const aActive = a.configured || a.keyCount > 0 ? 1 : 0;
+      const bActive = b.configured || b.keyCount > 0 ? 1 : 0;
+      return bActive - aActive;
+    });
+  }, [data.providers]);
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,76 +89,83 @@ export default function ProviderTable({
         setShowImportInput(false);
       }
     } catch {
-      // Errors are handled and displayed via configMessage in KeysTab
+      // Errors are displayed via configMessage + Toast
     } finally {
       setImporting(false);
     }
   };
 
+  const openAddModal = () => {
+    if (onOpenQuickAdd) {
+      onOpenQuickAdd();
+    } else {
+      setEditingCustomProvider(null);
+      setCustomProviderModalOpen(true);
+    }
+  };
+
   return (
     <section className="glass-panel">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-        <h2 style={{ fontSize: '1.25rem', margin: 0, color: '#fff', fontWeight: 600 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem', flexWrap: 'wrap', gap: '0.6rem' }}>
+        <h2 style={{ fontSize: '1.2rem', margin: 0, color: '#fff', fontWeight: 600 }}>
           {t.providerKeyPools}
         </h2>
-        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
           {onImportProviderLink && (
             <button
+              type="button"
               onClick={() => {
                 setShowImportInput(!showImportInput);
                 setImportLinkValue('');
               }}
               style={{
-                padding: '0.4rem 0.8rem',
-                borderRadius: '6px',
-                border: '1px solid rgba(255,255,255,0.08)',
-                backgroundColor: showImportInput ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.04)',
+                padding: '0.45rem 0.85rem',
+                borderRadius: '8px',
+                border: '1px solid rgba(255,255,255,0.1)',
+                backgroundColor: showImportInput ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.04)',
                 color: '#d1d5db',
                 cursor: 'pointer',
-                fontSize: '0.85rem',
-                fontWeight: 'bold',
-                transition: 'all 0.2s',
+                fontSize: '0.84rem',
+                fontWeight: 600,
+                transition: 'all 0.15s',
               }}
-              onMouseEnter={(e) => { if (!showImportInput) e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.08)'; }}
-              onMouseLeave={(e) => { if (!showImportInput) e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.04)'; }}
             >
               {t.importProviderLink}
             </button>
           )}
           <button
-            onClick={() => {
-              setEditingCustomProvider(null);
-              setCustomProviderModalOpen(true);
-            }}
+            type="button"
+            onClick={openAddModal}
             style={{
-              padding: '0.4rem 0.8rem',
-              borderRadius: '6px',
+              padding: '0.48rem 0.95rem',
+              borderRadius: '8px',
               border: 'none',
-              backgroundColor: '#2563eb',
+              background: 'linear-gradient(135deg, #2563eb, #4f46e5)',
               color: 'white',
               cursor: 'pointer',
               fontSize: '0.85rem',
-              fontWeight: 'bold',
-              transition: 'all 0.2s',
+              fontWeight: 700,
+              boxShadow: '0 3px 12px rgba(37, 99, 235, 0.3)',
+              transition: 'all 0.15s',
             }}
-            onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = '#1d4ed8'; }}
-            onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = '#2563eb'; }}
           >
-            {t.addCustomProvider}
+            {isZh ? '➕ 添加供应商 / 密钥' : '➕ Add Provider / Key'}
           </button>
         </div>
       </div>
+
       {showImportInput && (
         <form
           onSubmit={handleImportSubmit}
           style={{
             display: 'flex',
             gap: '0.5rem',
-            marginBottom: '1rem',
+            marginTop: '0.75rem',
+            marginBottom: '0.9rem',
             padding: '0.75rem',
-            borderRadius: '8px',
-            backgroundColor: 'rgba(0, 0, 0, 0.15)',
-            border: '1px solid rgba(255, 255, 255, 0.06)',
+            borderRadius: '10px',
+            backgroundColor: 'rgba(0, 0, 0, 0.2)',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
             alignItems: 'center',
             flexWrap: 'wrap',
             animation: 'slideDown 0.2s ease-out',
@@ -159,13 +177,16 @@ export default function ProviderTable({
             value={importLinkValue}
             onChange={(e) => setImportLinkValue(e.target.value)}
             disabled={importing || operationLoading}
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
             style={{
               flex: 1,
               minWidth: '240px',
-              padding: '0.45rem 0.75rem',
-              borderRadius: '6px',
-              border: '1px solid rgba(255, 255, 255, 0.08)',
-              backgroundColor: 'rgba(0, 0, 0, 0.25)',
+              padding: '0.5rem 0.75rem',
+              borderRadius: '8px',
+              border: '1px solid rgba(255, 255, 255, 0.1)',
+              backgroundColor: 'rgba(0, 0, 0, 0.3)',
               color: '#fff',
               fontSize: '0.85rem',
               outline: 'none',
@@ -175,13 +196,13 @@ export default function ProviderTable({
             type="submit"
             disabled={importing || operationLoading || !importLinkValue.trim()}
             style={{
-              padding: '0.45rem 0.9rem',
-              borderRadius: '6px',
+              padding: '0.5rem 0.95rem',
+              borderRadius: '8px',
               border: 'none',
               backgroundColor: '#10b981',
               color: 'white',
-              fontSize: '0.85rem',
-              fontWeight: 'bold',
+              fontSize: '0.84rem',
+              fontWeight: 700,
               cursor: (importing || operationLoading || !importLinkValue.trim()) ? 'not-allowed' : 'pointer',
               opacity: (importing || operationLoading || !importLinkValue.trim()) ? 0.5 : 1,
             }}
@@ -196,12 +217,12 @@ export default function ProviderTable({
             }}
             disabled={importing || operationLoading}
             style={{
-              padding: '0.45rem 0.9rem',
-              borderRadius: '6px',
+              padding: '0.5rem 0.85rem',
+              borderRadius: '8px',
               border: '1px solid rgba(255, 255, 255, 0.08)',
               backgroundColor: 'transparent',
               color: '#d1d5db',
-              fontSize: '0.85rem',
+              fontSize: '0.84rem',
               cursor: (importing || operationLoading) ? 'not-allowed' : 'pointer',
             }}
           >
@@ -209,26 +230,32 @@ export default function ProviderTable({
           </button>
         </form>
       )}
-      <p style={{ fontSize: '0.85rem', color: '#9ca3af', marginTop: 0, marginBottom: '1.25rem' }}>
+
+      <p style={{ fontSize: '0.83rem', color: '#9ca3af', marginTop: 0, marginBottom: '1rem' }}>
         {t.providerKeyPoolsDesc}
       </p>
+
       <div style={{ overflowX: 'auto' }}>
-        <table className="styled-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
+        <table className="styled-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
           <thead>
             <tr>
-              <th style={{ textAlign: 'left', padding: '0.75rem 0.5rem' }}>{t.tblProvider}</th>
-              <th style={{ textAlign: 'center', padding: '0.75rem 0.5rem', minWidth: '132px', whiteSpace: 'nowrap' }}>{t.tblStatus}</th>
-              <th style={{ textAlign: 'center', padding: '0.75rem 0.5rem' }}>{t.tblKeys}</th>
-              <th style={{ textAlign: 'center', padding: '0.75rem 0.5rem' }}>{t.tblAvailable}</th>
-              <th style={{ textAlign: 'left', padding: '0.75rem 0.5rem' }}>{t.tblModelPrefixes}</th>
-              <th style={{ textAlign: 'center', padding: '0.75rem 0.5rem' }}>{t.ccSwitchExportCol || (lang === 'zh' ? '导出' : 'Export')}</th>
+              <th style={{ textAlign: 'left', padding: '0.68rem 0.55rem' }}>{t.tblProvider}</th>
+              <th style={{ textAlign: 'center', padding: '0.68rem 0.55rem', minWidth: '116px', whiteSpace: 'nowrap' }}>{t.tblStatus}</th>
+              <th style={{ textAlign: 'center', padding: '0.68rem 0.55rem', whiteSpace: 'nowrap' }}>{t.tblKeys}</th>
+              <th style={{ textAlign: 'left', padding: '0.68rem 0.55rem' }}>{t.tblModelPrefixes}</th>
+              <th style={{ textAlign: 'right', padding: '0.68rem 0.55rem', whiteSpace: 'nowrap' }}>
+                {isZh ? '操作' : 'Action'}
+              </th>
             </tr>
           </thead>
           <tbody>
-            {data.providers.map((p) => {
+            {sortedProviders.map((p) => {
               const isSelected = selectedProvider === p.id;
               const status = getProviderStatusView(p);
               const styles = statusStyles[status.tone];
+              const visiblePrefixes = p.modelPrefixes.slice(0, 3);
+              const extraPrefixCount = Math.max(0, p.modelPrefixes.length - visiblePrefixes.length);
+
               return (
                 <tr
                   key={p.id}
@@ -238,49 +265,119 @@ export default function ProviderTable({
                     backgroundColor: isSelected ? 'rgba(59, 130, 246, 0.08)' : 'transparent',
                   }}
                 >
-                  <td style={{ padding: '0.75rem 0.5rem', fontWeight: '600', color: isSelected ? '#60a5fa' : '#f3f4f6' }}>
-                    {isSelected ? '👉 ' : ''}{p.name}
+                  <td style={{ padding: '0.72rem 0.55rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 600, color: isSelected ? '#60a5fa' : '#f3f4f6' }}>
+                        {p.name}
+                      </span>
+                      {p.isCustom && (
+                        <span style={{
+                          fontSize: '0.68rem',
+                          padding: '0.08rem 0.4rem',
+                          borderRadius: '999px',
+                          background: 'rgba(139, 92, 246, 0.14)',
+                          border: '1px solid rgba(139, 92, 246, 0.28)',
+                          color: '#c4b5fd',
+                        }}>
+                          {isZh ? '自定义' : 'Custom'}
+                        </span>
+                      )}
+                    </div>
                   </td>
-                  <td style={{ padding: '0.75rem 0.5rem', textAlign: 'center', whiteSpace: 'nowrap' }}>
+
+                  <td style={{ padding: '0.72rem 0.55rem', textAlign: 'center', whiteSpace: 'nowrap' }}>
                     <span style={{
-                      padding: '0.2rem 0.6rem', borderRadius: '999px', fontSize: '0.8rem', fontWeight: 600,
+                      padding: '0.2rem 0.58rem',
+                      borderRadius: '999px',
+                      fontSize: '0.77rem',
+                      fontWeight: 600,
                       backgroundColor: styles.backgroundColor,
                       color: styles.color,
                       border: styles.border,
                       display: 'inline-flex',
                       alignItems: 'center',
-                      gap: '0.35rem',
+                      gap: '0.32rem',
                       whiteSpace: 'nowrap',
                     }}>
                       <span aria-hidden="true">{status.dot}</span>
-                      {t[status.labelKey]}
+                      {status.tone === 'down'
+                        ? (isZh ? '未配置' : 'Not set')
+                        : t[status.labelKey]}
                     </span>
                   </td>
-                  <td style={{ padding: '0.75rem 0.5rem', textAlign: 'center', color: '#d1d5db' }}>{p.keyCount}</td>
-                  <td style={{ padding: '0.75rem 0.5rem', textAlign: 'center' }}>
+
+                  <td style={{ padding: '0.72rem 0.55rem', textAlign: 'center', whiteSpace: 'nowrap' }}>
                     <span style={{
-                      color: p.availableKeys > 0 ? '#34d399' : '#ef4444',
-                      fontWeight: 'bold',
+                      color: p.availableKeys > 0 ? '#34d399' : '#94a3b8',
+                      fontWeight: 700,
                     }}>
                       {p.availableKeys}
                     </span>
+                    <span style={{ color: '#64748b', fontSize: '0.8rem' }}> / {p.keyCount}</span>
                   </td>
-                  <td style={{
-                    padding: '0.75rem 0.5rem', fontFamily: 'monospace', fontSize: '0.85rem',
-                    color: '#9ca3af',
-                  }}>
-                    {p.modelPrefixes.join(', ')}
+
+                  <td
+                    title={p.modelPrefixes.join(', ')}
+                    style={{
+                      padding: '0.72rem 0.55rem',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                      fontSize: '0.8rem',
+                      color: '#94a3b8',
+                      maxWidth: '240px',
+                    }}
+                  >
+                    {visiblePrefixes.join(', ')}
+                    {extraPrefixCount > 0 && (
+                      <span style={{ color: '#64748b', marginLeft: '0.3rem' }}>+{extraPrefixCount}</span>
+                    )}
                   </td>
-                  <td style={{ padding: '0.75rem 0.5rem', textAlign: 'center' }}>
-                    <CcSwitchImportButton
-                      apiKey={apiKey}
-                      lang={lang}
-                      t={t}
-                      mode="provider"
-                      providerId={p.id}
-                      providerName={p.name}
-                      compact
-                    />
+
+                  <td
+                    style={{ padding: '0.72rem 0.55rem', textAlign: 'right', whiteSpace: 'nowrap' }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProvider(isSelected ? null : p.id)}
+                        style={{
+                          padding: '0.32rem 0.72rem',
+                          borderRadius: '7px',
+                          border: isSelected
+                            ? '1px solid rgba(96, 165, 250, 0.55)'
+                            : p.keyCount === 0
+                              ? '1px solid rgba(59, 130, 246, 0.45)'
+                              : '1px solid rgba(255, 255, 255, 0.12)',
+                          backgroundColor: isSelected
+                            ? 'rgba(59, 130, 246, 0.2)'
+                            : p.keyCount === 0
+                              ? 'rgba(37, 99, 235, 0.16)'
+                              : 'rgba(255, 255, 255, 0.04)',
+                          color: isSelected || p.keyCount === 0 ? '#93c5fd' : '#e2e8f0',
+                          cursor: 'pointer',
+                          fontSize: '0.78rem',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {isSelected
+                          ? (isZh ? '收起' : 'Close')
+                          : p.keyCount === 0
+                            ? (isZh ? '+ 添加密钥' : '+ Add Key')
+                            : (isZh ? '管理密钥' : 'Manage')}
+                      </button>
+
+                      {p.keyCount > 0 && (
+                        <CcSwitchImportButton
+                          apiKey={apiKey}
+                          lang={lang}
+                          t={t}
+                          mode="provider"
+                          providerId={p.id}
+                          providerName={p.name}
+                          compact
+                        />
+                      )}
+                    </div>
                   </td>
                 </tr>
               );

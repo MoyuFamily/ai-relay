@@ -3,8 +3,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import StepperIndicator from '@/app/admin/components/StepperIndicator';
 import CustomProviderModal from '@/app/admin/components/CustomProviderModal';
+import KeysTab from '@/app/admin/components/KeysTab';
+import ProviderConfigEditor from '@/app/admin/components/ProviderConfigEditor';
 import { getProviderStatusView } from '@/app/admin/components/ProviderTable';
-import { buildDraftProviderFromForm, validateApiKeyInput } from '@/app/admin/components/provider-templates';
+import {
+  autoGenerateCustomProviderIdentity,
+  buildDraftProviderFromForm,
+  detectSmartPaste,
+  formatValidationError,
+  validateApiKeyInput,
+} from '@/app/admin/components/provider-templates';
 
 describe('iteration one provider CRUD UI helpers', () => {
   it('renders a three-step provider creation stepper with active and completed states', () => {
@@ -134,5 +142,186 @@ describe('iteration one provider CRUD UI helpers', () => {
     expect(html).not.toContain('复用现有模型');
     expect(html).toContain('overscroll-behavior:contain');
     expect(html).toContain('touch-action:pan-y');
+    expect(html).toContain('<dialog');
+    expect(html).toContain('closedby="any"');
+    expect(html).toContain('<details');
+    expect(html).toContain('高级设置');
+    expect(html).toContain('按模型自动识别');
+    expect(html).not.toContain('输入价格');
+    expect(html).not.toContain('输出价格');
+  });
+
+  it('detects Cherry Studio and NewAPI JSON smart pastes without false positives on raw keys', () => {
+    expect(detectSmartPaste('cherrystudio://providers/api-keys?v=1&data=abc')).toBe('cherrystudio');
+    expect(detectSmartPaste('{"url":"https://relay.example.com","key":"sk-12345678901234567890"}')).toBe('newapi-json');
+    expect(detectSmartPaste('sk-1234567890abcdef1234')).toBeNull();
+    expect(detectSmartPaste('https://api.openai.com/v1')).toBeNull();
+  });
+
+  it('auto-generates collision-free custom provider identity from URL or display name', () => {
+    expect(
+      autoGenerateCustomProviderIdentity('https://relay.myhost.dev/v1', '', [{ id: 'openai', isCustom: false }])
+    ).toEqual({
+      id: 'myhost_dev',
+      displayName: 'Myhost Dev',
+    });
+
+    expect(
+      autoGenerateCustomProviderIdentity('https://api.openai.com/v1', '', [{ id: 'openai', isCustom: false }])
+    ).toEqual({
+      id: 'openai_com',
+      displayName: 'Openai Com',
+    });
+
+    expect(
+      autoGenerateCustomProviderIdentity('', '我的中转站', [{ id: 'custom_relay', isCustom: false }])
+    ).toEqual({
+      id: 'custom_relay_import',
+      displayName: '我的中转站',
+    });
+  });
+
+  it('maps validation slugs to actionable zh and en messages', () => {
+    expect(formatValidationError('missing-api-key', 'zh')).toContain('API Key');
+    expect(formatValidationError('api-key-too-short', 'zh', 16)).toContain('16');
+    expect(formatValidationError('invalid-base-url', 'en')).toContain('https://');
+    expect(formatValidationError('invalid-base-url', 'en')).toContain('Ollama');
+  });
+
+  it('renders zero-state quick-start cards in KeysTab when no provider has keys yet', () => {
+    const html = renderToStaticMarkup(
+      <KeysTab
+        data={{
+          status: 'ok',
+          timestamp: 'now',
+          providers: [
+            { id: 'openai', name: 'OpenAI', keyCount: 0, availableKeys: 0, configured: false, modelPrefixes: ['gpt-'] },
+          ],
+          usage: { requests: 0, tokens: 0, promptTokens: 0, completionTokens: 0, providers: {} },
+          quota: { daily: { used: 0, limit: 0 }, monthly: { used: 0, limit: 0 }, allowed: true, isOverride: false },
+          config: { dailyLimit: null, monthlyLimit: null, apiKeyMinLength: 20 },
+        }}
+        lang="zh"
+        t={{
+          providerKeyPools: '🔑 供应商与密钥',
+          providerKeyPoolsDesc: '管理你的供应商密钥',
+          tblProvider: '供应商',
+          tblStatus: '状态',
+          tblKeys: '密钥',
+          tblModelPrefixes: '支持模型前缀',
+          statusOk: '配置正常',
+          statusNoKeys: '无可用密钥',
+          importProviderLink: '🔗 链接导入',
+        }}
+        selectedProvider={null}
+        setSelectedProvider={() => undefined}
+        providerKeys={null}
+        providerFallbacks={null}
+        newKeyInput=""
+        setNewKeyInput={() => undefined}
+        operationLoading={false}
+        configMessage={null}
+        setConfigMessage={() => undefined}
+        testingHash={null}
+        testingInput={false}
+        activeFallbacks={[]}
+        setActiveFallbacks={() => undefined}
+        selectedFallbackToAdd=""
+        setSelectedFallbackToAdd={() => undefined}
+        onAddKey={async () => undefined}
+        onDeleteKey={async () => undefined}
+        onTestKey={async () => undefined}
+        onTestInputKey={async () => undefined}
+        onTestAndAddKey={async () => undefined}
+        onSaveFallbacks={async () => undefined}
+        onResetFallbacks={async () => undefined}
+        customProviderModalOpen={false}
+        setCustomProviderModalOpen={() => undefined}
+        editingCustomProvider={null}
+        setEditingCustomProvider={() => undefined}
+        onSaveCustomProvider={async () => undefined}
+        onTestCustomProvider={async () => ({ valid: true })}
+        onFetchProviderModels={async () => ({ models: [] })}
+        onImportProviderLink={async () => true}
+        onDeleteCustomProvider={async () => undefined}
+        apiKey="test-admin-key"
+      />
+    );
+
+    expect(html).toContain('30 秒接入你的第一个 AI 供应商');
+    expect(html).toContain('第三方中转站');
+    expect(html).toContain('+ 添加密钥');
+  });
+
+  it('renders minimalist single-key input with reveal toggle and bulk paste option in ProviderConfigEditor', () => {
+    const html = renderToStaticMarkup(
+      <ProviderConfigEditor
+        data={{
+          status: 'ok',
+          timestamp: 'now',
+          providers: [
+            {
+              id: 'openai',
+              name: 'OpenAI',
+              keyCount: 1,
+              availableKeys: 1,
+              configured: true,
+              modelPrefixes: ['gpt-'],
+              models: [{ id: 'gpt-6-luna', displayName: 'GPT-6 Luna', contextWindow: 1000000 }],
+            },
+          ],
+          usage: { requests: 0, tokens: 0, promptTokens: 0, completionTokens: 0, providers: {} },
+          quota: { daily: { used: 0, limit: 0 }, monthly: { used: 0, limit: 0 }, allowed: true, isOverride: false },
+          config: { dailyLimit: null, monthlyLimit: null, apiKeyMinLength: 20 },
+        }}
+        lang="zh"
+        t={{
+          btnClose: '关闭',
+          loadingConfig: '加载中',
+          btnTestingKey: '测试中...',
+          btnTestKey: '🧪 测试',
+          btnDeleteKey: '删除',
+          cancel: '取消',
+          testModelLabel: '测试模型：',
+          modelSelectorAuto: '自动 (Auto)',
+          keySourceEnv: '环境变量',
+          deleteEnvKeyTitle: '删除',
+          deleteKvKeyTitle: '删除',
+        }}
+        selectedProvider="openai"
+        setSelectedProvider={() => undefined}
+        providerKeys={[{ hash: 'abc12345', masked: 'sk-1***9999', source: 'managed' }]}
+        providerFallbacks={null}
+        newKeyInput=""
+        setNewKeyInput={() => undefined}
+        operationLoading={false}
+        configMessage={null}
+        setConfigMessage={() => undefined}
+        testingHash={null}
+        testingInput={false}
+        keyTestResults={{ abc12345: { status: 'success', message: '验证成功' } }}
+        activeFallbacks={[]}
+        setActiveFallbacks={() => undefined}
+        selectedFallbackToAdd=""
+        setSelectedFallbackToAdd={() => undefined}
+        onAddKey={async () => undefined}
+        onDeleteKey={async () => undefined}
+        onTestKey={async () => undefined}
+        onTestInputKey={async () => undefined}
+        onTestAndAddKey={async () => undefined}
+        onSaveFallbacks={async () => undefined}
+        onResetFallbacks={async () => undefined}
+        setEditingCustomProvider={() => undefined}
+        setCustomProviderModalOpen={() => undefined}
+        onDeleteCustomProvider={async () => undefined}
+      />
+    );
+
+    expect(html).toContain('验证并添加');
+    expect(html).toContain('批量粘贴多条');
+    expect(html).toContain('aria-pressed="false"');
+    expect(html).toContain('sk-1***9999');
+    expect(html).toContain('✅ 验证成功');
+    expect(html).toContain('<details');
   });
 });

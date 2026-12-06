@@ -27,6 +27,7 @@ interface Props {
   loading: boolean;
   onRunChecks: () => void;
   onOpenKeys: (providerId?: string) => void;
+  onQuickAddProvider?: (templateId?: string) => void;
 }
 
 interface CheckGuide {
@@ -98,7 +99,7 @@ function CheckRow({ label, ok, hint, guide, t }: { label: string; ok: boolean; h
   );
 }
 
-export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loading, onRunChecks, onOpenKeys }: Props) {
+export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loading, onRunChecks, onOpenKeys, onQuickAddProvider }: Props) {
   const [origin, setOrigin] = useState('https://your-relay.example.com');
   const [snippetTab, setSnippetTab] = useState<ClientSnippetTab>('openai');
   const [copied, setCopied] = useState(false);
@@ -291,7 +292,7 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
         t.setupProviderKeysStep3,
       ],
       actionLabel: t.setupOpenKeysAction,
-      onAction: () => onOpenKeys(firstUnconfiguredProvider?.id),
+      onAction: () => (onQuickAddProvider ? onQuickAddProvider() : onOpenKeys(firstUnconfiguredProvider?.id)),
     },
   };
 
@@ -404,10 +405,10 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
               <button
                 type="button"
                 className="tab-btn active"
-                onClick={() => onOpenKeys(firstUnconfiguredProvider?.id || 'openai')}
+                onClick={() => (onQuickAddProvider ? onQuickAddProvider() : onOpenKeys(firstUnconfiguredProvider?.id || 'openai'))}
                 style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
               >
-                {isZh ? '去配置 →' : 'Configure →'}
+                {isZh ? '去添加 →' : 'Add Key →'}
               </button>
             )}
           </div>
@@ -456,7 +457,7 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
             <button
               type="button"
               className="tab-btn active"
-              onClick={() => onOpenKeys('openai')}
+              onClick={() => (onQuickAddProvider ? onQuickAddProvider() : onOpenKeys('openai'))}
               style={{ padding: '0.4rem 0.85rem', fontSize: '0.82rem' }}
             >
               🔑 {isZh ? '添加第一个密钥' : 'Add First Key'}
