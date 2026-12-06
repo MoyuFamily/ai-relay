@@ -39,6 +39,7 @@ const content = {
       api: 'API',
       models: '模型',
       architecture: '架构',
+      demo: '在线体验',
       admin: '管理后台',
     },
     hero: {
@@ -47,6 +48,7 @@ const content = {
       subtitle: '轻量、开箱即用的个人 AI API 网关 — 一个端点，统一路由所有大模型',
       description: '支持 Cloudflare Workers 与 Vercel 一键部署、Docker 自托管与本机 CLI 运行。部署后打开 /admin 自动生成并锁定访问密钥，2 分钟拥有多 Provider 路由、多 Key 轮换、OpenAI ↔ Anthropic 跨协议转换、Fallback 与可视化管理后台。',
       quickstart: '2 分钟部署',
+      demo: '免登录在线体验',
       github: 'GitHub',
       deployCf: 'Cloudflare 一键部署',
       deployVercel: 'Vercel 一键部署',
@@ -163,6 +165,7 @@ const content = {
       api: 'API',
       models: 'Models',
       architecture: 'Architecture',
+      demo: 'Live Demo',
       admin: 'Admin',
     },
     hero: {
@@ -171,6 +174,7 @@ const content = {
       subtitle: 'Lightweight personal AI API gateway — one endpoint for all your LLM providers',
       description: 'One-click deploy to Cloudflare Workers or Vercel, self-host with Docker, or run the local CLI. Open /admin after deploy to auto-generate and lock your access key — multi-provider routing, key rotation, OpenAI ↔ Anthropic translation, fallback, and a visual Admin console ready in 2 minutes.',
       quickstart: 'Deploy in 2 minutes',
+      demo: 'Try Live Demo',
       github: 'GitHub',
       deployCf: 'Deploy to Cloudflare',
       deployVercel: 'Deploy to Vercel',
@@ -453,6 +457,7 @@ export default function Homepage({ providers }: { providers: HomepageProvider[] 
           <a href="#api">{t.nav.api}</a>
           <a href="#models">{t.nav.models}</a>
           <a href="#architecture">{t.nav.architecture}</a>
+          <a href="/demo">{t.nav.demo}</a>
         </nav>
         <a className={styles.adminButton} href="/admin">
           {t.nav.admin}
@@ -481,6 +486,9 @@ export default function Homepage({ providers }: { providers: HomepageProvider[] 
             <a className={styles.primaryButton} href="#quickstart">
               {t.hero.quickstart}
               <ArrowIcon />
+            </a>
+            <a className={styles.secondaryButton} href="/demo">
+              <span className={styles.btnText}>🧪 {t.hero.demo}</span>
             </a>
             <a className={styles.secondaryButton} href={githubUrl} target="_blank" rel="noreferrer">
               <span className={styles.btnIcon}><GitHubIcon /></span>

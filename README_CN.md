@@ -5,11 +5,12 @@
 **轻量、开箱即用的个人 AI API 网关 — 一个端点，统一路由所有大模型**
 
 [![Version](https://img.shields.io/badge/Version-3.2.0-green.svg)](CHANGELOG.md)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-10b981)](https://airelay.moyuday.com/demo)
 [![npm CLI](https://img.shields.io/npm/v/%40moyutech%2Fairelay?label=npm%20CLI&color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/MoyuFamily/ai-relay?style=flat&color=f59e0b)](https://github.com/MoyuFamily/ai-relay/stargazers)
 
-[English](README.md) · **中文**
+[English](README.md) · **中文** · [**🧪 免登录在线体验 Demo**](https://airelay.moyuday.com/demo)
 
 </div>
 
@@ -134,7 +135,11 @@ claude
 - **可视化管理后台**：集中管理上游密钥池、多端分发密钥、模型别名、用量监控、实时测试、企微/飞书/钉钉/Slack 告警与一键备份迁移。
 
 <div align="center">
-<img src="docs/assets/screenshots/admin-overview.png" alt="AI Relay Admin" width="860">
+<a href="https://airelay.moyuday.com/demo">
+  <img src="docs/assets/screenshots/admin-overview.png" alt="AI Relay Admin" width="860">
+</a>
+
+<sub>👆 <a href="https://airelay.moyuday.com/demo"><strong>免登录在线体验完整后台 Demo（只读沙盒）→</strong></a></sub>
 </div>
 
 <details>

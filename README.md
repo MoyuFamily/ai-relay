@@ -5,11 +5,12 @@
 **Lightweight personal AI API gateway — one endpoint for all your LLM providers**
 
 [![Version](https://img.shields.io/badge/Version-3.2.0-green.svg)](CHANGELOG.md)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Try%20Now-10b981)](https://airelay.moyuday.com/demo)
 [![npm CLI](https://img.shields.io/npm/v/%40moyutech%2Fairelay?label=npm%20CLI&color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/MoyuFamily/ai-relay?style=flat&color=f59e0b)](https://github.com/MoyuFamily/ai-relay/stargazers)
 
-**English** · [中文](README_CN.md)
+**English** · [中文](README_CN.md) · [**🧪 Live Demo (No Login)**](https://airelay.moyuday.com/demo)
 
 </div>
 
@@ -134,7 +135,11 @@ claude
 - **Full Visual Admin Console**: Manage provider key pools, extra client keys, model aliases, live relay testing, usage analytics, Slack/Feishu/WeCom/DingTalk webhooks, and 1-click backup/migration.
 
 <div align="center">
-<img src="docs/assets/screenshots/admin-overview.png" alt="AI Relay Admin" width="860">
+<a href="https://airelay.moyuday.com/demo">
+  <img src="docs/assets/screenshots/admin-overview.png" alt="AI Relay Admin" width="860">
+</a>
+
+<sub>👆 <a href="https://airelay.moyuday.com/demo"><strong>Try the interactive Live Demo (read-only, no login required) →</strong></a></sub>
 </div>
 
 <details>
