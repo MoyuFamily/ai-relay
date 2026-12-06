@@ -576,20 +576,32 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
                     : error}
             </p>
           )}
-          <a
-            href={GITHUB_REPO_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{
-              fontSize: '0.8rem', color: '#94a3b8', textDecoration: 'none',
-              display: 'inline-flex', alignItems: 'center', gap: '0.35rem',
-              transition: 'color 0.2s',
-            }}
-            onMouseEnter={(e) => { e.currentTarget.style.color = '#fbbf24'; }}
-            onMouseLeave={(e) => { e.currentTarget.style.color = '#94a3b8'; }}
-          >
-            ⭐ MoyuFamily/ai-relay
-          </a>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', fontSize: '0.8rem', color: '#94a3b8' }}>
+            <Link
+              href="/demo"
+              style={{
+                color: '#6ee7b7', textDecoration: 'none',
+                display: 'inline-flex', alignItems: 'center', gap: '0.3rem',
+              }}
+            >
+              🧪 {lang === 'zh' ? '免登录体验 Demo' : 'Live Demo'}
+            </Link>
+            <span style={{ opacity: 0.4 }}>·</span>
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{
+                color: '#94a3b8', textDecoration: 'none',
+                display: 'inline-flex', alignItems: 'center', gap: '0.35rem',
+                transition: 'color 0.2s',
+              }}
+              onMouseEnter={(e) => { e.currentTarget.style.color = '#fbbf24'; }}
+              onMouseLeave={(e) => { e.currentTarget.style.color = '#94a3b8'; }}
+            >
+              ⭐ MoyuFamily/ai-relay
+            </a>
+          </div>
         </div>
       </main>
     );

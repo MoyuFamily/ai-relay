@@ -193,12 +193,13 @@ const npmReadme = `<div align="center">
 **One local endpoint (\`http://127.0.0.1:3147\`) for OpenAI, Anthropic (Claude), Google Gemini, DeepSeek, OpenRouter & custom compatible relays.**
 
 [![npm version](https://img.shields.io/npm/v/%40moyutech%2Fairelay?color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Try%20Now-10b981)](https://airelay.moyuday.com/demo)
 [![npm downloads](https://img.shields.io/npm/dm/%40moyutech%2Fairelay?color=blue)](https://www.npmjs.com/package/@moyutech/airelay)
 [![GitHub Stars](https://img.shields.io/github/stars/MoyuFamily/ai-relay?style=flat&color=f59e0b)](https://github.com/MoyuFamily/ai-relay)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/MoyuFamily/ai-relay/blob/main/LICENSE)
 
-[GitHub Repository](https://github.com/MoyuFamily/ai-relay) · [Full CLI Guide (中文)](https://github.com/MoyuFamily/ai-relay/blob/main/CLI_GUIDE.md) · [Deploy Free Web Console](#want-a-visual-web-console)
+[GitHub Repository](https://github.com/MoyuFamily/ai-relay) · [**🧪 Live Demo (No Login)**](https://airelay.moyuday.com/demo) · [Full CLI Guide (中文)](https://github.com/MoyuFamily/ai-relay/blob/main/CLI_GUIDE.md) · [Deploy Free Web Console](#want-a-visual-web-console)
 
 </div>
 
@@ -281,7 +282,11 @@ Deploy the full **AI Relay** web gateway + visual Admin Console (key pools, live
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/MoyuFamily/ai-relay&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22upstash%22%2C%22productSlug%22%3A%22upstash-kv%22%2C%22protocol%22%3A%22storage%22%7D%5D)
 
 <div align="center">
-<img src="https://raw.githubusercontent.com/MoyuFamily/ai-relay/main/docs/assets/screenshots/admin-overview.png" alt="AI Relay Admin Console" width="820">
+<a href="https://airelay.moyuday.com/demo">
+  <img src="https://raw.githubusercontent.com/MoyuFamily/ai-relay/main/docs/assets/screenshots/admin-overview.png" alt="AI Relay Admin Console" width="820">
+</a>
+
+<sub>👆 <a href="https://airelay.moyuday.com/demo"><strong>Try the interactive Live Demo (read-only, no login required) →</strong></a></sub>
 </div>
 
 Then pair your local CLI to your deployed console:
