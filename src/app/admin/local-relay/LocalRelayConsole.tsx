@@ -297,8 +297,8 @@ export default function LocalRelayConsole({ isDemoRoute = false }: { isDemoRoute
         <h2 style={{ margin: '0 0 0.85rem', fontSize: '1.15rem', color: '#fff' }}>Quick Start</h2>
         <ol style={{ margin: 0, paddingLeft: '1.35rem', display: 'flex', flexDirection: 'column', gap: '0.7rem', lineHeight: 1.6 }}>
           <li>
-            Clone &amp; link CLI:{' '}
-            <code style={codePillStyle}>git clone https://github.com/MoyuFamily/ai-relay.git &amp;&amp; cd ai-relay &amp;&amp; pnpm install &amp;&amp; pnpm link --global</code>
+            Install CLI globally:{' '}
+            <code style={codePillStyle}>npm install -g @moyutech/airelay</code>
           </li>
           <li>
             Bind this machine to Admin:{' '}

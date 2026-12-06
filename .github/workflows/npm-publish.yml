@@ -1,4 +1,4 @@
-name: Publish CLI to npm (airelay)
+name: Publish CLI to npm (@moyutech/airelay)
 
 on:
   push:

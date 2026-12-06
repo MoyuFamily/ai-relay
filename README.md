@@ -5,6 +5,7 @@
 **Lightweight personal AI API gateway — one endpoint for all your LLM providers**
 
 [![Version](https://img.shields.io/badge/Version-3.1.0-green.svg)](CHANGELOG.md)
+[![npm CLI](https://img.shields.io/npm/v/%40moyutech%2Fairelay?label=npm%20CLI&color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/MoyuFamily/ai-relay?style=flat&color=f59e0b)](https://github.com/MoyuFamily/ai-relay/stargazers)
 
@@ -85,8 +86,11 @@ Deploy https://github.com/MoyuFamily/ai-relay on this server using Docker per do
 <summary><strong>💻 Run Locally (<code>airelay</code> CLI · Direct Local Gateway for Claude Code / Codex)</strong></summary>
 
 ```bash
-git clone https://github.com/MoyuFamily/ai-relay.git && cd ai-relay
-pnpm install && pnpm link --global
+# Run directly with npx (no clone needed)
+npx @moyutech/airelay init && npx @moyutech/airelay local:start
+
+# Or install globally (provides the `airelay` command)
+npm install -g @moyutech/airelay
 airelay login https://your-relay.example.com && airelay local:start
 ```
 
