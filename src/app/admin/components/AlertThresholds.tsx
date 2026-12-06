@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState, useEffect } from 'react';
 import type { AlertThreshold } from '../types';
 
@@ -49,7 +50,7 @@ export default function AlertThresholds({
     try {
       // Only send thresholds that have at least one limit set
       const payload = thresholds.filter(t => t.dailyRequestLimit || t.dailyTokenLimit);
-      const res = await fetch('/api/admin/webhooks/thresholds', {
+      const res = await fetch(adminApiUrl('/api/admin/webhooks/thresholds'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',

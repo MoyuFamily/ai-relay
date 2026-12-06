@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState, useRef, useEffect } from 'react';
 
 interface StatsBackupRestoreProps {
@@ -51,7 +52,7 @@ export default function StatsBackupRestore({ apiKey, lang, t, onRefreshData }: S
     setBackupLoading(true);
     setMessage(null);
     try {
-      const res = await fetch(`/api/admin/backup/stats?startDate=${startDate}&endDate=${endDate}`, {
+      const res = await fetch(adminApiUrl(`/api/admin/backup/stats?startDate=${startDate}&endDate=${endDate}`), {
         headers: {
           Authorization: `Bearer ${apiKey}`,
         },
@@ -114,7 +115,7 @@ export default function StatsBackupRestore({ apiKey, lang, t, onRefreshData }: S
         return;
       }
 
-      const res = await fetch('/api/admin/backup/stats', {
+      const res = await fetch(adminApiUrl('/api/admin/backup/stats'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

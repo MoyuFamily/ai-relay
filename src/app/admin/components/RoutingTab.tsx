@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import { useState, useEffect, useCallback } from 'react';
 
 // ============================================================
@@ -267,7 +268,7 @@ export default function RoutingTab({ apiKey, lang, initialData }: RoutingTabProp
     try {
       setLoading(true);
       setError('');
-      const res = await fetch('/api/admin/routing', {
+      const res = await fetch(adminApiUrl('/api/admin/routing'), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });
@@ -299,7 +300,7 @@ export default function RoutingTab({ apiKey, lang, initialData }: RoutingTabProp
     try {
       setSaving(true);
       setMessage('');
-      const res = await fetch('/api/admin/routing', {
+      const res = await fetch(adminApiUrl('/api/admin/routing'), {
         method: 'PUT',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -330,7 +331,7 @@ export default function RoutingTab({ apiKey, lang, initialData }: RoutingTabProp
   // Reset provider failures
   const resetFailures = async (provider: string) => {
     try {
-      const res = await fetch('/api/admin/routing', {
+      const res = await fetch(adminApiUrl('/api/admin/routing'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,

@@ -5,6 +5,7 @@ node_modules
 .wrangler
 out
 dist
+dist-npm
 coverage
 
 # Git & editor metadata

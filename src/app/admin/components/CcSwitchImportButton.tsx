@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useEffect, useState } from 'react';
 
 type CcSwitchApp = 'claude' | 'claude-desktop' | 'codex' | 'hermes' | 'openclaw';
@@ -66,7 +67,7 @@ export default function CcSwitchImportButton({
     let cancelled = false;
     setLoading(true);
     setMessage(null);
-    fetch(`/api/admin/providers/${providerId}/keys`, {
+    fetch(adminApiUrl(`/api/admin/providers/${providerId}/keys`), {
       headers: { Authorization: `Bearer ${apiKey}` },
       cache: 'no-store',
     })
@@ -107,7 +108,7 @@ export default function CcSwitchImportButton({
         params.set('keyHash', selectedKeyHash);
       }
 
-      const res = await fetch(`/api/admin/cc-switch/export?${params.toString()}`, {
+      const res = await fetch(adminApiUrl(`/api/admin/cc-switch/export?${params.toString()}`), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });

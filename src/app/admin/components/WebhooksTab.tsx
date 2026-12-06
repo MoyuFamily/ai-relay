@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import type { WebhookSettings, AlertThreshold } from '../types';
 import WebhookList from './WebhookList';
@@ -118,7 +119,7 @@ export default function WebhooksTab({ apiKey, lang, providers, onRefreshData }: 
   const fetchSettings = useCallback(async () => {
     setLoadingSettings(true);
     try {
-      const res = await fetch('/api/admin/webhooks', {
+      const res = await fetch(adminApiUrl('/api/admin/webhooks'), {
         headers: { Authorization: `Bearer ${apiKey}` },
       });
       if (!res.ok) throw new Error('Failed to load');

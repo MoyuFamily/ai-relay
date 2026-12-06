@@ -1,0 +1,65 @@
+name: Publish CLI to npm (airelay)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, smoke-test, and npm publish --dry-run without uploading"
+        type: boolean
+        default: false
+      version_override:
+        description: "Optional semver override (e.g. 3.1.1); defaults to tag or package.json"
+        type: string
+        default: ""
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Pack & Publish airelay
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure latest npm CLI (supports OIDC Trusted Publishing)
+        run: npm install -g npm@latest
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Pack, smoke-test & publish airelay
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=(--provenance)
+
+          if [ -n "${{ inputs.version_override }}" ]; then
+            EXTRA_ARGS+=(--version "${{ inputs.version_override }}")
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            EXTRA_ARGS+=(--version "${GITHUB_REF_NAME#v}")
+          fi
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            EXTRA_ARGS+=(--dry-run)
+          fi
+
+          pnpm run publish:cli -- "${EXTRA_ARGS[@]}"

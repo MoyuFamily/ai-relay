@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import React, { useState } from 'react';
 
 interface CcSwitchExportProps {
@@ -29,7 +30,7 @@ export default function CcSwitchExport({ apiKey, lang, t }: CcSwitchExportProps)
     setLoading(true);
     setMessage(null);
     try {
-      const res = await fetch('/api/admin/cc-switch/export?mode=providers', {
+      const res = await fetch(adminApiUrl('/api/admin/cc-switch/export?mode=providers'), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });

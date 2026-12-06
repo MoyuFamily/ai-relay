@@ -5,6 +5,7 @@
 
 'use client';
 
+import { adminApiUrl } from './lib/api-url';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { AdminData, ProviderFallbacks } from './types';
 import { buildImportedProviderConfig, parseProviderImportLink } from './provider-import';
@@ -55,7 +56,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/admin${forceRefresh ? '?refresh=1' : ''}`, {
+      const res = await fetch(adminApiUrl(`/api/admin${forceRefresh ? '?refresh=1' : ''}`), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });
@@ -92,11 +93,11 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setConfigMessage(null);
     try {
       const [keysRes, fallbacksRes] = await Promise.all([
-        fetch(`/api/admin/providers/${providerId}/keys`, {
+        fetch(adminApiUrl(`/api/admin/providers/${providerId}/keys`), {
           headers: { Authorization: `Bearer ${apiKey}` },
           cache: 'no-store',
         }),
-        fetch(`/api/admin/providers/${providerId}/fallbacks`, {
+        fetch(adminApiUrl(`/api/admin/providers/${providerId}/fallbacks`), {
           headers: { Authorization: `Bearer ${apiKey}` },
           cache: 'no-store',
         }),
@@ -141,7 +142,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setOperationLoading(true);
     setConfigMessage(null);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProvider}/keys`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/keys`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -181,7 +182,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setOperationLoading(true);
     setConfigMessage(null);
     try {
-      const res = await fetch(`/api/admin/providers/${providerId}/keys`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${providerId}/keys`), {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
@@ -212,7 +213,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
   const handleTestKeyGeneral = useCallback(async (providerId: string, hash: string, model?: string) => {
     setTestingHash(hash);
     try {
-      const res = await fetch(`/api/admin/providers/${providerId}/keys/test`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${providerId}/keys/test`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -241,7 +242,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     if (!selectedProvider || !newKeyInput.trim()) return;
     setTestingInput(true);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProvider}/keys/test`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/keys/test`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -274,7 +275,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setConfigMessage(null);
     try {
       // Step 1: Test
-      const testRes = await fetch(`/api/admin/providers/${selectedProvider}/keys/test`, {
+      const testRes = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/keys/test`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -294,7 +295,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
       // Step 2: Add
       setTestingInput(false);
       setOperationLoading(true);
-      const addRes = await fetch(`/api/admin/providers/${selectedProvider}/keys`, {
+      const addRes = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/keys`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -323,7 +324,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setOperationLoading(true);
     setConfigMessage(null);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProvider}/fallbacks`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/fallbacks`), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -351,7 +352,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setOperationLoading(true);
     setConfigMessage(null);
     try {
-      const res = await fetch(`/api/admin/providers/${selectedProvider}/fallbacks`, {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/fallbacks`), {
         method: 'DELETE',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -373,7 +374,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
   const handleSaveQuota = useCallback(async (dailyLimit: number | null, monthlyLimit: number | null) => {
     setOperationLoading(true);
     try {
-      const res = await fetch('/api/admin/quota', {
+      const res = await fetch(adminApiUrl('/api/admin/quota'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -398,7 +399,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     if (!confirm(t.confirmResetQuota)) return;
     setOperationLoading(true);
     try {
-      const res = await fetch('/api/admin/quota', {
+      const res = await fetch(adminApiUrl('/api/admin/quota'), {
         method: 'DELETE',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -418,7 +419,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
   }, [apiKey, t, fetchData]);
 
   const handleTestCustomProvider = useCallback(async (provider: any, apiKeyValue: string, model?: string) => {
-    const res = await fetch(`/api/admin/providers/${provider.name}/keys/test`, {
+    const res = await fetch(adminApiUrl(`/api/admin/providers/${provider.name}/keys/test`), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -434,7 +435,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
   }, [apiKey, t]);
 
   const handleFetchProviderModels = useCallback(async (provider: any, apiKeyValue: string) => {
-    const res = await fetch('/api/admin/providers/models', {
+    const res = await fetch(adminApiUrl('/api/admin/providers/models'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -453,7 +454,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     setOperationLoading(true);
     try {
       const { apiKey: apiKeyValue, ...providerConfig } = provider;
-      const res = await fetch('/api/admin/providers', {
+      const res = await fetch(adminApiUrl('/api/admin/providers'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -466,7 +467,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
         throw new Error(resData.error?.message || 'Failed to save custom provider');
       }
       if (typeof apiKeyValue === 'string' && apiKeyValue.trim()) {
-        const keyRes = await fetch(`/api/admin/providers/${providerConfig.name}/keys`, {
+        const keyRes = await fetch(adminApiUrl(`/api/admin/providers/${providerConfig.name}/keys`), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -501,7 +502,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
       let discoveredModels: any[] = [];
 
       try {
-        const modelsRes = await fetch('/api/admin/providers/models', {
+        const modelsRes = await fetch(adminApiUrl('/api/admin/providers/models'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -565,7 +566,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     if (!confirm(t.deleteCustomProviderConfirm)) return;
     setOperationLoading(true);
     try {
-      const res = await fetch('/api/admin/providers', {
+      const res = await fetch(adminApiUrl('/api/admin/providers'), {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',

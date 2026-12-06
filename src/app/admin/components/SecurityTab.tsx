@@ -1,5 +1,6 @@
 'use client';
 
+import { adminApiUrl } from '../lib/api-url';
 import { useState, useEffect, useCallback } from 'react';
 
 // ============================================================
@@ -285,7 +286,7 @@ export default function SecurityTab({ apiKey, lang }: SecurityTabProps) {
     try {
       setLoading(true);
       setError('');
-      const res = await fetch('/api/admin/security', {
+      const res = await fetch(adminApiUrl('/api/admin/security'), {
         headers: { Authorization: `Bearer ${apiKey}` },
         cache: 'no-store',
       });
@@ -336,7 +337,7 @@ export default function SecurityTab({ apiKey, lang }: SecurityTabProps) {
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await fetch('/api/admin/keys/test', {
+      const res = await fetch(adminApiUrl('/api/admin/keys/test'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -362,7 +363,7 @@ export default function SecurityTab({ apiKey, lang }: SecurityTabProps) {
     setRotating(true);
     try {
       // Step 1: Add the new key
-      const addRes = await fetch('/api/admin/keys', {
+      const addRes = await fetch(adminApiUrl('/api/admin/keys'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -381,7 +382,7 @@ export default function SecurityTab({ apiKey, lang }: SecurityTabProps) {
       // Step 2: Delete old key (by hash)
       // Note: The existing delete API uses key hash
       let deleteOldFailed = false;
-      const delRes = await fetch(`/api/admin/keys?provider=${rotateTarget.providerId}&keyHash=${rotateTarget.keyHash}`, {
+      const delRes = await fetch(adminApiUrl(`/api/admin/keys?provider=${rotateTarget.providerId}&keyHash=${rotateTarget.keyHash}`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${apiKey}` },
       });
