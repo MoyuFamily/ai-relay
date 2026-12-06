@@ -45,8 +45,7 @@ const VERCEL_DEPLOY_URL = 'https://vercel.com/new/clone?repository-url=https://g
 
 export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: boolean }) {
   const [apiKey, setApiKey] = useState(isDemoRoute ? 'demo-readonly' : '');
-  const [demoMode, setDemoMode] = useState(false);
-  const [demoDisabled, setDemoDisabled] = useState(false);
+  const [demoMode, setDemoMode] = useState(isDemoRoute);
   const [lang, setLang] = useState<'zh' | 'en'>('zh');
   const [bootstrapStatus, setBootstrapStatus] = useState<{
     checked: boolean;
@@ -130,26 +129,12 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
   useEffect(() => {
     if (isDemoRoute) {
       setLoading(true);
-      fetch('/api/demo/bootstrap', { cache: 'no-store' })
-        .then(async (res) => {
-          if (!res.ok) {
-            setDemoDisabled(true);
-            setBootstrapStatus((prev) => ({ ...prev, checked: true }));
-            return null;
-          }
-          const status = await res.json();
-          if (!status?.demoMode) {
-            setDemoDisabled(true);
-            setBootstrapStatus((prev) => ({ ...prev, checked: true }));
-            return null;
-          }
-          setDemoMode(true);
-          setApiKey('demo-readonly');
-          setActiveTab('overview');
-          setBootstrapStatus({ checked: true, initialized: true, canBootstrap: false, storageBackend: 'demo' });
-          const adminRes = await fetch('/api/demo', { cache: 'no-store' });
-          return adminRes.ok ? adminRes.json() : null;
-        })
+      setDemoMode(true);
+      setApiKey('demo-readonly');
+      setActiveTab('overview');
+      setBootstrapStatus({ checked: true, initialized: true, canBootstrap: false, storageBackend: 'demo' });
+      fetch('/api/demo', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
         .then((json) => {
           if (json) {
             setData(json);
@@ -157,7 +142,7 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
           }
         })
         .catch(() => {
-          setDemoDisabled(true);
+          setError('failed_fetch');
         })
         .finally(() => setLoading(false));
       return;
@@ -398,46 +383,6 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
     // logs tab manages its own data fetching + localStorage
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authenticated, activeTab]);
-
-  if (isDemoRoute && demoDisabled) {
-    return (
-      <main style={{
-        minHeight: '100vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-        background: 'radial-gradient(circle at top, #1e293b, #09090b)', color: '#e5e7eb',
-        padding: '2rem', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-      }}>
-        <div style={{
-          maxWidth: '460px', width: '100%', padding: '2rem', borderRadius: '16px',
-          background: 'rgba(30, 41, 59, 0.45)', border: '1px solid rgba(255, 255, 255, 0.08)',
-          display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem', textAlign: 'center',
-        }}>
-          <LogoIcon size={44} />
-          <h1 style={{ margin: 0, fontSize: '1.45rem', color: '#fff' }}>
-            {lang === 'zh' ? '公开演示模式未开启' : 'Public Demo Mode Is Disabled'}
-          </h1>
-          <p style={{ margin: 0, fontSize: '0.9rem', color: '#94a3b8', lineHeight: 1.6 }}>
-            {lang === 'zh'
-              ? '当前实例未开启只读演示页面。管理员可在环境变量中设置 ENABLE_PUBLIC_DEMO=true 后重新启动，不影响原有 /admin 后台。'
-              : 'This instance does not expose a public /demo sandbox. Set ENABLE_PUBLIC_DEMO=true to enable it without affecting your private /admin console.'}
-          </p>
-          <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.25rem' }}>
-            <Link href="/" style={{
-              padding: '0.55rem 1.1rem', borderRadius: '8px', background: 'rgba(255,255,255,0.06)',
-              border: '1px solid rgba(255,255,255,0.1)', color: '#e5e7eb', textDecoration: 'none', fontSize: '0.88rem',
-            }}>
-              {t.navHome}
-            </Link>
-            <Link href="/admin" style={{
-              padding: '0.55rem 1.1rem', borderRadius: '8px', background: '#2563eb',
-              color: '#fff', textDecoration: 'none', fontSize: '0.88rem', fontWeight: 600,
-            }}>
-              {lang === 'zh' ? '前往管理后台' : 'Go to Admin'}
-            </Link>
-          </div>
-        </div>
-      </main>
-    );
-  }
 
   if (isDemoRoute && !authenticated) {
     return (

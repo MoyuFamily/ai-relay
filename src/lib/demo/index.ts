@@ -1,23 +1,14 @@
 // ============================================================
-// AI Relay — Read-Only Live Demo Sandbox (RELAY_DEMO_MODE=true)
+// AI Relay — Built-In Read-Only Live Demo Sandbox (/demo & /api/demo/*)
 // ============================================================
-// Edge-runtime safe: zero Node.js built-ins, zero storage I/O,
-// zero outbound upstream calls. When RELAY_DEMO_MODE=true:
-//   - GET /api/admin/*, /api/local/devices, /api/status, /health
-//     serve realistic, dynamically timestamped sample data.
+// Pure mock read-only data: zero storage I/O, zero access to real keys or env,
+// zero outbound upstream calls. Always safe to expose alongside a private /admin:
+//   - GET /api/demo/* serves realistic, dynamically timestamped sample data.
 //   - All write methods (POST/PUT/PATCH/DELETE), /v1/*, and /api/cron/*
 //     are rejected with HTTP 403 (`demo_read_only`).
 //   - Production auth (`src/lib/admin/auth.ts`) remains untouched.
 
 import { PROVIDERS } from '@/lib/providers/registry';
-
-export function isDemoMode(): boolean {
-  const candidates = [process.env.ENABLE_PUBLIC_DEMO, process.env.RELAY_DEMO_MODE];
-  return candidates.some((val) => {
-    const raw = val?.trim().toLowerCase();
-    return raw === 'true' || raw === '1';
-  });
-}
 
 export const DEMO_READ_ONLY_ERROR = {
   error: {
@@ -805,29 +796,15 @@ function jsonNoStore(data: unknown, status = 200): Response {
 }
 
 /**
- * Handles requests to `/api/demo/*` when public demo mode is enabled
- * (`ENABLE_PUBLIC_DEMO=true` or `RELAY_DEMO_MODE=true`).
- * Maps `/api/demo/...` onto the virtual admin/local demo dispatch paths so
- * the real `/admin`, `/api/admin/*`, `/v1/*`, and `/api/cron/*` routes remain
+ * Handles requests to `/api/demo/*`.
+ * Maps `/api/demo/...` onto virtual demo endpoints using pure sample data so
+ * real `/admin`, `/api/admin/*`, `/v1/*`, and `/api/cron/*` routes stay
  * completely isolated and untouched.
  */
 export function handleDemoApiRequest(
   request: Request,
   pathSegments: string[] = []
 ): Response {
-  if (!isDemoMode()) {
-    return jsonNoStore(
-      {
-        error: {
-          message: 'Public demo mode is disabled on this instance.',
-          type: 'demo_disabled',
-          code: 404,
-        },
-      },
-      404
-    );
-  }
-
   const url = new URL(request.url);
   const subPath = pathSegments.join('/');
   const mappedPath =
@@ -843,15 +820,13 @@ export function handleDemoApiRequest(
 
   const mappedUrl = new URL(mappedPath + url.search, url.origin);
   const mappedReq = new Request(mappedUrl.toString(), { method: request.method });
-  return handleDemoModeRequest(mappedReq) ?? jsonNoStore(DEMO_READ_ONLY_ERROR, 403);
+  return handleDemoModeRequest(mappedReq);
 }
 
 /**
  * Internal dispatcher for demo endpoints.
- * Returns a Response for every matched path, or `null` when demo mode is off.
  */
-export function handleDemoModeRequest(request: Request): Response | null {
-  if (!isDemoMode()) return null;
+export function handleDemoModeRequest(request: Request): Response {
 
   const url = new URL(request.url);
   const { pathname, searchParams } = url;
@@ -1124,10 +1099,6 @@ export function handleDemoModeRequest(request: Request): Response | null {
     });
   }
 
-  // Fallback for any other unmatched /api/admin/* GET route
-  if (pathname.startsWith('/api/admin') || pathname.startsWith('/api/local')) {
-    return jsonNoStore(DEMO_READ_ONLY_ERROR, 403);
-  }
-
-  return null;
+  // Fallback for any other unmatched route
+  return jsonNoStore(DEMO_READ_ONLY_ERROR, 403);
 }

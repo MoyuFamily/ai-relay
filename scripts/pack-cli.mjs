@@ -100,7 +100,11 @@ const cliPkg = {
     'Lightweight personal AI API gateway CLI — unified OpenAI & Anthropic endpoint for Claude Code, Codex, Cursor, and local scripts',
   type: 'module',
   bin: {
-    airelay: './bin/airelay.mjs',
+    airelay: 'bin/airelay.mjs',
+  },
+  publishConfig: {
+    access: 'public',
+    registry: 'https://registry.npmjs.org',
   },
   files: ['bin', 'dist', 'README.md', 'LICENSE'],
   engines: {

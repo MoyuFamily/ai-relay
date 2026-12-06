@@ -66,11 +66,6 @@ export default function LocalRelayConsole({ isDemoRoute = false }: { isDemoRoute
         headers: { Authorization: `Bearer ${tokenToUse}` },
         cache: 'no-store',
       });
-      if (isDemoRoute && res.status === 404) {
-        setAuthenticated(false);
-        setAuthError('Public demo mode is disabled on this instance.');
-        return;
-      }
       if (res.status === 503) {
         setAuthenticated(false);
         setAuthError('Server auth is not configured. Set RELAY_API_KEY or RELAY_ADMIN_KEY first.');

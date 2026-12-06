@@ -106,20 +106,12 @@
 
 ---
 
-### 如何在现有 VPS 上同时开放公开只读体验页（`/demo`）而不影响真实 `/admin`？
+### `/demo` 在线只读演示页会影响我自己的 `/admin` 后台或密钥吗？
 
-只需在现有实例的环境变量中增加 `ENABLE_PUBLIC_DEMO=true`（也兼容 `RELAY_DEMO_MODE=true`）并重启容器即可：
+完全不会。`/demo` 与 `/api/demo/*` 是开箱即用的独立只读模拟沙盒，无需任何额外环境变量：
 
-```bash
-docker run -d --name ai-relay --restart unless-stopped \
-  -p 3000:3000 \
-  -v ai-relay-data:/app/data \
-  -e ENABLE_PUBLIC_DEMO=true \
-  ghcr.io/moyufamily/ai-relay:latest
-```
-
-- **真实服务完全隔离**：`/admin`、`/api/admin/*`、`/v1/*` 与 `/api/cron/*` 保持原有密钥鉴权与生产数据，不受任何影响。
-- **公开体验页免登录**：访客打开 `/demo` 即可浏览完整只读控制台（请求全部走隔离的 `/api/demo/*` 模拟接口，不触碰真实数据库/密钥，不发起上游请求）；所有写操作返回 `403 demo_read_only`。
+- **零真实数据接触**：`/api/demo/*` 只返回内置模拟数据，不读取真实存储、环境变量或上游 Key，也不发起任何上游请求；所有写操作均返回 `403 demo_read_only`。
+- **真实服务完全独立**：`/admin`、`/api/admin/*`、`/v1/*` 与 `/api/cron/*` 保持原有密钥鉴权与生产数据，不受任何影响。部署完成后可直接把 `https://你的域名/demo` 分享给他人预览。
 
 ---
 

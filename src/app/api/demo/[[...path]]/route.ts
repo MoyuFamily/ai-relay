@@ -1,10 +1,8 @@
 // ============================================================
 // AI Relay — Isolated Read-Only Public Demo API (/api/demo/*)
 // ============================================================
-// Serves read-only mock data ONLY when ENABLE_PUBLIC_DEMO=true
-// (or RELAY_DEMO_MODE=true). Completely isolated from /api/admin/*,
-// /v1/*, and /api/cron/* so an instance can host its own private
-// /admin alongside a public /demo page.
+// Always-available read-only mock data for `/demo`. Completely
+// isolated from /api/admin/*, /v1/*, /api/cron/*, and real keys.
 
 import { NextRequest } from 'next/server';
 import { handleDemoApiRequest } from '@/lib/demo';

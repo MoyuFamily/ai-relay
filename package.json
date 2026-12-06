@@ -23,6 +23,7 @@
     "test:watch": "vitest",
     "build:cli": "node scripts/build-cli.mjs",
     "pack:cli": "node scripts/pack-cli.mjs",
+    "publish:cli": "node scripts/publish-cli.mjs",
     "ci:local": "bash scripts/ci-local.sh",
     "cli": "node cli/bin.mjs",
     "local:start": "node cli/bin.mjs local:start"
