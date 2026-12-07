@@ -6,6 +6,7 @@
 import { NextRequest } from 'next/server';
 import { requireCronOrAdminAuth } from '@/lib/admin';
 import { probeAllProviders } from '@/lib/health/probe';
+import { getLowBalanceThresholdUsd, probeAllProviderBalances } from '@/lib/billing/balance';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,9 +17,25 @@ export async function GET(request: NextRequest) {
   if (auth) return auth;
 
   const refresh = request.nextUrl.searchParams.get('refresh') === '1';
-  const { timestamp, providers } = await probeAllProviders(refresh);
+  const includeBalances =
+    request.nextUrl.searchParams.get('balances') === '1' || getLowBalanceThresholdUsd() > 0;
 
-  return Response.json({ success: true, timestamp, providers }, {
-    headers: { 'Cache-Control': 'no-store, max-age=0' },
-  });
+  const [{ timestamp, providers }, balanceReport] = await Promise.all([
+    probeAllProviders(refresh),
+    includeBalances
+      ? probeAllProviderBalances({ forceRefresh: refresh }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  return Response.json(
+    {
+      success: true,
+      timestamp,
+      providers,
+      ...(balanceReport ? { balances: balanceReport.balances, lowBalanceThresholdUsd: balanceReport.thresholdUsd } : {}),
+    },
+    {
+      headers: { 'Cache-Control': 'no-store, max-age=0' },
+    }
+  );
 }
