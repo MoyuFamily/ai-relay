@@ -11,7 +11,7 @@ export interface ProviderConfig {
   displayName: string;             // Human-readable name
   baseUrl: string;                 // Default upstream base URL
   modelPrefixes: string[];         // e.g. ['gpt-', 'chatgpt-']
-  headerFormat: 'openai' | 'anthropic' | 'azure';  // Auth header format
+  headerFormat: 'openai' | 'anthropic' | 'azure' | 'gemini';  // Auth header format
   envKeyField: string;             // Env var name for API keys
   envBaseUrlField?: string;        // Env var name for custom base URL
   userAgent?: string;              // Optional custom User-Agent (overrides default)
@@ -64,6 +64,8 @@ export interface RelayResult {
   response: Response;
   provider: ProviderConfig;
   apiKey: ApiKey;
+  /** True when a Gemini-native request was translated to an OpenAI-compatible upstream. */
+  geminiTranslatedFromOpenAI?: boolean;
   /** Abort the active upstream fetch (e.g. when client disconnects mid-stream). */
   abortUpstream?: () => void;
 }

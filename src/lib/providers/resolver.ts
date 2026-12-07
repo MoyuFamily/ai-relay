@@ -383,6 +383,46 @@ export function getUpstreamResponsesUrl(provider: ProviderConfig): string {
 }
 
 /**
+ * Whether a provider speaks native Google Gemini `/v1beta/models/{model}:generateContent`.
+ * True for explicit `headerFormat: 'gemini'`, the built-in `google` provider, or any
+ * base URL pointing to `generativelanguage.googleapis.com` or ending in `/v1beta`.
+ */
+export function isGeminiNativeProvider(provider: ProviderConfig): boolean {
+  if (provider.headerFormat === 'gemini') return true;
+  if (provider.name === 'google') return true;
+  const base = resolveProviderBase(provider).trim().toLowerCase().replace(/\/+$/, '');
+  return base.includes('generativelanguage.googleapis.com') || base.endsWith('/v1beta');
+}
+
+/**
+ * Build the native Google Gemini upstream URL for generateContent / streamGenerateContent.
+ * Strips `/openai` from OpenAI-compat Gemini URLs (`.../v1beta/openai` -> `.../v1beta`)
+ * and appends `/v1beta` to bare origins.
+ */
+export function getUpstreamGeminiUrl(
+  provider: ProviderConfig,
+  model: string,
+  isStream: boolean
+): string {
+  const rawBase = resolveProviderBase(provider).trim().replace(/\/+$/, '');
+  let base = rawBase.replace(/\/openai$/i, '');
+  try {
+    const parsed = new URL(base);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/v1beta';
+      base = parsed.toString().replace(/\/+$/, '');
+    } else if (/\/v1$/i.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(/\/v1$/i, '/v1beta');
+      base = parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // Keep as-is
+  }
+  const action = isStream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+  return `${base}/models/${encodeURIComponent(model)}:${action}`;
+}
+
+/**
  * Resolves a model ID suitable for the fallback provider based on the original model ID.
  * Maps reasoning models to reasoning models, cheap models to cheap models, and standard models to standard models.
  */

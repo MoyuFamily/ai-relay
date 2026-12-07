@@ -194,13 +194,28 @@ export async function validateTempKey(token: string): Promise<boolean> {
 }
 
 /**
- * Validate the relay API key from the Authorization or x-api-key header.
+ * Validate the relay API key from Authorization, x-api-key, x-goog-api-key,
+ * or Gemini `?key=` query parameter.
  * Returns true if valid, false otherwise.
  */
 export async function validateAuth(request: Request): Promise<boolean> {
   const authHeader = request.headers.get('authorization');
   const anthropicKeyHeader = request.headers.get('x-api-key');
-  const token = authHeader?.replace(/^Bearer\s+/i, '').trim() || anthropicKeyHeader?.trim() || '';
+  const googKeyHeader = request.headers.get('x-goog-api-key');
+  let queryKey = '';
+  if (!authHeader && !anthropicKeyHeader && !googKeyHeader) {
+    try {
+      queryKey = new URL(request.url).searchParams.get('key')?.trim() || '';
+    } catch {
+      queryKey = '';
+    }
+  }
+  const token =
+    authHeader?.replace(/^Bearer\s+/i, '').trim() ||
+    anthropicKeyHeader?.trim() ||
+    googKeyHeader?.trim() ||
+    queryKey ||
+    '';
   if (!token) return false;
 
   if (token.startsWith('sk-relay-temp-')) {
