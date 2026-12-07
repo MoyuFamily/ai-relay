@@ -4,8 +4,9 @@
 
 import type { AnthropicMessagesRequest, ChatCompletionRequest, ResponsesAPIRequest } from '../types';
 import type { RelayResult, ProviderConfig, ApiKey } from '../providers/types';
-import { resolveProvider, getUpstreamUrl, getUpstreamResponsesUrl, getUpstreamGeminiUrl, isGeminiNativeProvider, resolveModelAlias, resolveFallbackModel, resolveUpstreamModel, getAllProviders } from '../providers';
-import { selectKey, markCooldown, getKeyPool } from './key-pool';
+import { resolveProvider, resolveCandidateProvidersFromData, parsePinnedProviderModel, getUpstreamUrl, getUpstreamResponsesUrl, getUpstreamGeminiUrl, isGeminiNativeProvider, resolveModelAlias, resolveFallbackModel, resolveUpstreamModel, getAllProviders } from '../providers';
+import { selectKey, markCooldown, markKeyStatus, recordKeySuccess, getKeyPool } from './key-pool';
+import { recordFailoverSaved } from './failover-stats';
 import { buildHeaders, transformToAnthropic, transformAnthropicToOpenAI } from './transform';
 import { transformGeminiToOpenAI } from './gemini-transform';
 import { RelayError } from '../errors';
@@ -309,6 +310,23 @@ function recordError(
   runAfterResponse(() => getErrorStorage().then((s) => s.recordError({ provider, keyHash, statusCode, reason })));
 }
 
+async function readErrorSnippet(response: Response | null | undefined): Promise<string> {
+  try {
+    if (!response || typeof response.text !== 'function') return '';
+    const text = await response.text();
+    return text.slice(0, 2048);
+  } catch {
+    return '';
+  }
+}
+
+function isQuotaExhaustedSnippet(snippet: string): boolean {
+  if (!snippet) return false;
+  return /insufficient[_\s-]?quota|insufficient[_\s-]?balance|quota[_\s-]?exceeded|exceeded your current quota|out of credits|credit balance is too low|billing[_\s-]?hard[_\s-]?limit|余额不足|额度不足|欠费/i.test(
+    snippet
+  );
+}
+
 /**
  * Core relay function — forwards a request to the upstream provider.
  * Supports both streaming and non-streaming, and both Chat Completions and Responses API.
@@ -317,7 +335,8 @@ function recordError(
  * 1. Token bucket — proactive rate limiting before the request
  * 2. Circuit breaker — stops requests after consecutive 429s
  * 3. Exponential backoff — reactive delay between retries
- * 4. Key rotation — switch to next available key on 429/5xx
+ * 4. Key rotation & triage — 429 exponential cooldown / Retry-After, 402 exhausted, 401 invalid
+ * 5. Multi-relay pool & Tier failover — automatically fails over across same-model relays
  */
 export async function relayRequest(
   body: RelayRequestBody,
@@ -329,12 +348,32 @@ export async function relayRequest(
 ): Promise<RelayResult> {
   // Parallelize independent pre-flight lookups (runtime settings, provider resolution,
   // model alias, and smart-routing check) into a single concurrent batch.
-  const [, provider, resolvedRequestedModel, smartRoutingConfigured] = await Promise.all([
+  const maybePinned = body.model.includes('/') || body.model.includes('::');
+  const [, provider, resolvedAliasRaw, smartRoutingConfigured, preloadedProviders] = await Promise.all([
     getRuntimeSettings().catch(() => {}),
     resolveProvider(body.model),
     resolveModelAlias(body.model),
     isSmartRoutingConfigured(),
+    maybePinned ? getAllProviders() : Promise.resolve(null),
   ]);
+
+  const pinInfo =
+    maybePinned && preloadedProviders
+      ? parsePinnedProviderModel(body.model, preloadedProviders)
+      : { pinnedProvider: null, modelName: body.model };
+
+  if (pinInfo.pinnedDisabled) {
+    throw new RelayError(
+      `Provider "${pinInfo.pinnedName}" is disabled.`,
+      'invalid_request_error',
+      400
+    );
+  }
+
+  const isPinned = Boolean(pinInfo.pinnedProvider);
+  const resolvedRequestedModel = isPinned
+    ? await resolveModelAlias(pinInfo.modelName)
+    : resolvedAliasRaw;
 
   if (!provider) {
     throw new RelayError(
@@ -343,6 +382,15 @@ export async function relayRequest(
       400
     );
   }
+
+  // If pinned via `provider/model` or `provider::model`, rewrite body.model to the
+  // unwrapped model name and disable raw-body forwarding so upstream receives the clean model ID.
+  const effectiveBody: RelayRequestBody =
+    isPinned && resolvedRequestedModel !== body.model
+      ? { ...body, model: resolvedRequestedModel }
+      : body;
+  const effectiveRawBody =
+    isPinned && resolvedRequestedModel !== body.model ? undefined : rawBody;
 
   if (apiType === 'anthropicMessages') {
     if (!resolvedRequestedModel.toLowerCase().startsWith('claude-')) {
@@ -363,25 +411,26 @@ export async function relayRequest(
   }
 
   let effectiveProvider = provider;
-  let allProvidersCache: Record<string, ProviderConfig> | null = null;
+  let allProvidersCache: Record<string, ProviderConfig> | null = preloadedProviders;
   let precomputedFallbackNames: string[] | null = null;
 
-  if (smartRoutingConfigured) {
+  if (smartRoutingConfigured && !isPinned) {
     try {
       const [routingDecision, allProviders] = await Promise.all([
         smartRoute(provider.name, resolvedRequestedModel),
-        getAllProviders(),
+        allProvidersCache ? Promise.resolve(allProvidersCache) : getAllProviders(),
       ]);
       allProvidersCache = allProviders;
       if (routingDecision.provider !== provider.name) {
         const reroutedProvider = allProviders[routingDecision.provider];
-        if (reroutedProvider) {
+        if (reroutedProvider && reroutedProvider.enabled !== false) {
           console.log(`[smart-route] Rerouting ${provider.displayName} → ${reroutedProvider.displayName} (${routingDecision.reason})`);
           effectiveProvider = reroutedProvider;
         }
       }
-      precomputedFallbackNames = routingDecision.fallbackChain
-        .filter((name) => allProviders[name] && name !== effectiveProvider.name);
+      const smartFallbacks = routingDecision.fallbackChain
+        .filter((name) => allProviders[name] && allProviders[name].enabled !== false && name !== effectiveProvider.name);
+      precomputedFallbackNames = smartFallbacks;
       console.log(`[smart-route] Fallback chain: ${precomputedFallbackNames.join(' → ') || 'none'}`);
     } catch (e) {
       console.error('[smart-route] Failed, falling back to traditional failover:', e);
@@ -396,13 +445,19 @@ export async function relayRequest(
     }
   }
 
-  // Lazy fallback resolver: only consults priority-rule providerOrder / static fallback
-  // chain when primary is rate-limited or fails — avoiding KV reads on the >99% happy path.
+  // Lazy fallback resolver: only consults priority-rule providerOrder, automatic
+  // multi-relay pool candidates (same model ordered by Tier -> WRR), and static
+  // fallback chains when primary is rate-limited or fails.
   const loadFallbackNames = async (): Promise<string[]> => {
     if (precomputedFallbackNames !== null) {
       return precomputedFallbackNames;
     }
-    let resolved: string[] = [];
+    if (isPinned) {
+      precomputedFallbackNames = [];
+      return [];
+    }
+
+    // 1. Priority rule providerOrder takes precedence when configured
     try {
       const rules = await adminConfig.getPriorityRules();
       const priorityRule = findMatchingPriorityRule(rules, resolvedRequestedModel.toLowerCase());
@@ -413,25 +468,54 @@ export async function relayRequest(
           : priorityRule.providerOrder.filter((name) => name !== effectiveProvider.name);
         if (remaining.length > 0) {
           allProvidersCache = allProvidersCache ?? (await getAllProviders());
-          resolved = remaining.filter((name) => allProvidersCache![name]);
+          const resolved = remaining.filter((name) => allProvidersCache![name] && allProvidersCache![name].enabled !== false);
           if (resolved.length > 0) {
             console.log(`[priority-fallback] Using providerOrder: ${resolved.join(' → ')}`);
+            precomputedFallbackNames = resolved;
+            return resolved;
           }
         }
       }
     } catch {
-      // Priority rules are an optional override; ignore failures and fall back
-      // to the provider's own configured chain below.
+      // Ignore priority rule lookup failures
     }
 
-    if (resolved.length === 0) {
-      resolved = await adminConfig.getFallbackChain(
-        effectiveProvider.name,
-        effectiveProvider.fallbackProviders || effectiveProvider.fallbackProvider
-      );
+    // 2. Automatic same-model multi-relay pool (ordered by Tier -> WRR) + static fallback chain
+    const merged: string[] = [];
+    const seenFb = new Set<string>([effectiveProvider.name]);
+    const pushUnique = (entry: string) => {
+      const colonIdx = entry.indexOf(':');
+      const pName = colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
+      if (!seenFb.has(pName)) {
+        merged.push(entry);
+        seenFb.add(pName);
+      }
+    };
+
+    try {
+      allProvidersCache = allProvidersCache ?? (await getAllProviders());
+      const poolPlan = resolveCandidateProvidersFromData(resolvedRequestedModel, allProvidersCache, null, {
+        advanceCounter: true,
+      });
+      for (const candidate of poolPlan.candidates) {
+        if (candidate.name !== effectiveProvider.name) {
+          pushUnique(candidate.name);
+        }
+      }
+    } catch {
+      // Ignore pool lookup failures
     }
-    precomputedFallbackNames = resolved;
-    return resolved;
+
+    const staticChain = await adminConfig.getFallbackChain(
+      effectiveProvider.name,
+      effectiveProvider.fallbackProviders || effectiveProvider.fallbackProvider
+    );
+    for (const entry of staticChain) {
+      pushUnique(entry);
+    }
+
+    precomputedFallbackNames = merged;
+    return merged;
   };
 
   let primaryResult: { result: RelayResult | null; lastError: Error | null } = { result: null, lastError: null };
@@ -463,13 +547,13 @@ export async function relayRequest(
       primaryResult = await withConcurrency(
         () => tryProviderWithRetries(
           effectiveProvider,
-          body,
+          effectiveBody,
           apiKey,
           maxRetries,
           apiType,
           smartRoutingConfigured,
           userAgent,
-          rawBody,
+          effectiveRawBody,
           passthroughHeaders,
           clientSignal,
           true
@@ -504,13 +588,18 @@ export async function relayRequest(
       continue;
     }
 
+    if (fbProvider.enabled === false) {
+      console.warn(`[fallback] Provider ${fbProvider.displayName} is disabled, skipping`);
+      continue;
+    }
+
     if (attemptedProviders.has(fbProvider.name)) {
       console.warn(`[fallback] Provider ${fbProvider.displayName} already attempted in this request, skipping to avoid loop`);
       continue;
     }
     attemptedProviders.add(fbProvider.name);
 
-    console.log(`Trying fallback: ${fbProvider.displayName}${explicitModel ? ` (model: ${explicitModel})` : ''} (after ${provider.displayName} failed)`);
+    console.log(`Trying fallback: ${fbProvider.displayName}${explicitModel ? ` (model: ${explicitModel})` : ''} (after ${effectiveProvider.displayName} failed)`);
     const fbKey = await selectKey(fbProvider);
     if (!fbKey) {
       console.warn(`[fallback] ${fbProvider.displayName} has no API keys (env: ${fbProvider.envKeyField})`);
@@ -526,7 +615,7 @@ export async function relayRequest(
     }
 
     // If an explicit model was specified in the fallback entry, override the request model
-    const fbBody = explicitModel ? { ...body, model: explicitModel } : body;
+    const fbBody = explicitModel ? { ...effectiveBody, model: explicitModel } : effectiveBody;
 
     // Skip Anthropic-format providers for Responses API or Gemini Native (unsupported)
     if ((apiType === 'responses' || apiType === 'geminiNative') && fbProvider.headerFormat === 'anthropic') {
@@ -541,6 +630,12 @@ export async function relayRequest(
       () => tryProviderWithRetries(fbProvider, fbBody, fbKey, fbMaxRetries, apiType, smartRoutingConfigured, userAgent, undefined, passthroughHeaders, clientSignal)
     );
     if (fbResult.result) {
+      recordFailoverSaved({
+        model: resolvedRequestedModel,
+        fromProvider: effectiveProvider.name,
+        toProvider: fbProvider.name,
+        reason: primaryResult.lastError?.message,
+      });
       return fbResult.result;
     }
     errors.push({ provider: fbProvider.displayName, error: fbResult.lastError?.message || 'unknown error' });
@@ -707,35 +802,83 @@ async function tryProviderWithRetries(
 
       const latencyMs = Date.now() - startTime;
 
-      // 429 → record in rate limiter + try next key
+      // 429 → intelligent triage: quota exhaustion -> exhausted; otherwise Retry-After / exponential cooldown
       if (upstreamResponse.status === 429) {
-        await cancelResponseBody(upstreamResponse);
+        const retryAfterHeader = typeof upstreamResponse.headers?.get === 'function'
+          ? upstreamResponse.headers.get('retry-after')
+          : null;
+        const snippet = await readErrorSnippet(upstreamResponse);
         abortUpstream();
-        record429(provider.name);
-        markCooldown(currentKey);
-        recordError(provider.name, currentKey.hash, 429, 'Rate limited by upstream');
-        if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 429);
-        lastError = new Error('Rate limited by upstream');
+        if (isQuotaExhaustedSnippet(snippet)) {
+          const reason = `Quota exhausted (429): ${snippet.slice(0, 120)}`;
+          markKeyStatus(provider.name, currentKey, 'exhausted', reason);
+          recordError(provider.name, currentKey.hash, 402, reason);
+          if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 402);
+          lastError = new Error(reason);
+        } else {
+          record429(provider.name);
+          markCooldown(currentKey, { is429: true, retryAfterHeader });
+          recordError(provider.name, currentKey.hash, 429, 'Rate limited by upstream');
+          if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 429);
+          lastError = new Error('Rate limited by upstream');
+        }
         const nextKey = await selectKey(provider);
-        if (nextKey && nextKey.hash !== currentKey.hash) {
+        if (!nextKey) break;
+        if (nextKey.hash !== currentKey.hash) {
           currentKey = nextKey;
-          continue;
         }
         continue;
       }
 
-      // 401/403 → key invalid/expired, rotate to next key
-      if (upstreamResponse.status === 401 || upstreamResponse.status === 403) {
-        await cancelResponseBody(upstreamResponse);
+      // 402 → quota / balance exhausted: immediately quarantine key and emit alert
+      if (upstreamResponse.status === 402) {
+        const snippet = await readErrorSnippet(upstreamResponse);
         abortUpstream();
-        markCooldown(currentKey);
-        recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Auth failed — key invalid or expired');
-        if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, upstreamResponse.status);
+        const reason = snippet ? `Balance/quota exhausted (402): ${snippet.slice(0, 120)}` : 'Balance/quota exhausted (HTTP 402)';
+        markKeyStatus(provider.name, currentKey, 'exhausted', reason);
+        recordError(provider.name, currentKey.hash, 402, reason);
+        if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 402);
+        lastError = new Error(reason);
+        const nextKey = await selectKey(provider);
+        if (!nextKey) break;
+        currentKey = nextKey;
+        continue;
+      }
+
+      // 401 → invalid/revoked key: immediately quarantine key and emit alert
+      if (upstreamResponse.status === 401) {
+        const snippet = await readErrorSnippet(upstreamResponse);
+        abortUpstream();
+        const reason = snippet ? `Auth failed (401): ${snippet.slice(0, 120)}` : 'Auth failed — key invalid or revoked (HTTP 401)';
+        markKeyStatus(provider.name, currentKey, 'invalid', reason);
+        recordError(provider.name, currentKey.hash, 401, reason);
+        if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 401);
         lastError = new Error('Auth failed — key invalid or expired');
         const nextKey = await selectKey(provider);
-        if (nextKey && nextKey.hash !== currentKey.hash) {
+        if (!nextKey) break;
+        currentKey = nextKey;
+        continue;
+      }
+
+      // 403 → check if quota exhausted; otherwise cooldown and rotate
+      if (upstreamResponse.status === 403) {
+        const snippet = await readErrorSnippet(upstreamResponse);
+        abortUpstream();
+        if (isQuotaExhaustedSnippet(snippet)) {
+          const reason = `Quota exhausted (403): ${snippet.slice(0, 120)}`;
+          markKeyStatus(provider.name, currentKey, 'exhausted', reason);
+          recordError(provider.name, currentKey.hash, 403, reason);
+          lastError = new Error(reason);
+        } else {
+          markCooldown(currentKey);
+          recordError(provider.name, currentKey.hash, 403, 'Auth failed — key forbidden or model restricted');
+          lastError = new Error('Auth failed — key invalid or expired');
+        }
+        if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 403);
+        const nextKey = await selectKey(provider);
+        if (!nextKey) break;
+        if (nextKey.hash !== currentKey.hash) {
           currentKey = nextKey;
-          continue;
         }
         continue;
       }
@@ -749,14 +892,16 @@ async function tryProviderWithRetries(
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, upstreamResponse.status);
         lastError = new Error(`Upstream server error (HTTP ${upstreamResponse.status})`);
         const nextKey = await selectKey(provider);
-        if (nextKey && nextKey.hash !== currentKey.hash) {
+        if (!nextKey) break;
+        if (nextKey.hash !== currentKey.hash) {
           currentKey = nextKey;
           continue;
         }
         continue;
       }
 
-      // Success → record in rate limiter
+      // Success → record in rate limiter & reset key 429 backoff streak
+      recordKeySuccess(currentKey);
       recordSuccess(provider.name);
 
       if (smartRoutingConfigured) {

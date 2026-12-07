@@ -5,7 +5,7 @@
 // Falls back to source-code defaults when no KV override exists.
 
 import { withTimeout } from '@/lib/utils/timeout';
-import type { ProviderConfig } from '../providers/types';
+import type { ProviderConfig, ProviderKeyMeta, ProviderOverride } from '../providers/types';
 import type { PriorityRule } from './priority-rules-core';
 import { normalizePriorityRules } from './priority-rules-core';
 import { getCFEnvSync, getCFEnv, isCloudflareSync } from '@/lib/cf-env';
@@ -379,6 +379,8 @@ const PREFIX = {
   quota: 'admin:quota',            // admin:quota → Hash { dailyLimit, monthlyLimit }
   modelAliases: 'relay:models:aliases', // relay:models:aliases → JSON { aliases, hidden }
   priorityRules: 'relay:priority:rules', // relay:priority:rules → JSON PriorityRule[]
+  providerOverrides: 'admin:provider_overrides', // admin:provider_overrides → JSON Record<provider, ProviderOverride>
+  keyMeta: 'admin:key_meta:',      // admin:key_meta:{provider} → JSON Record<keyHash, ProviderKeyMeta>
 } as const;
 
 export async function getGlobalConfigVersion(forceRefresh = false): Promise<number> {
@@ -1209,8 +1211,9 @@ export async function deleteCustomProvider(name: string): Promise<void> {
   delete custom[name];
   await kv.set('admin:custom_providers', JSON.stringify(custom));
 
-  // Clean up keys, its own fallback chain, and references from other fallback chains.
+  // Clean up keys, key metadata, its own fallback chain, and references from other fallback chains.
   await kv.del(`admin:keys:${name}`);
+  await kv.del(`${PREFIX.keyMeta}${name}`);
   await kv.del(`admin:fallbacks:${name}`);
   await Promise.all(allProviderNames
     .filter((providerName) => providerName !== name)
@@ -1237,11 +1240,225 @@ export async function deleteCustomProvider(name: string): Promise<void> {
   await bumpGlobalConfigVersion(kv);
   clearCache('customProviders');
   clearCache(`keys:${name}`);
+  clearCache(`keyMeta:${name}`);
   clearCache('keys:all');
   clearCache(`fallback:${name}`);
   try {
     const { clearProvidersCache } = await import('../providers/resolver');
     clearProvidersCache();
+  } catch {
+    // ignore
+  }
+}
+
+// ── Provider Overrides (enabled, tier, weight, priceMultiplier, modelMapping) ──
+
+function normalizeProviderOverride(raw: unknown): ProviderOverride {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: ProviderOverride = {};
+  if (typeof obj.enabled === 'boolean') out.enabled = obj.enabled;
+  if (obj.tier === 1 || obj.tier === 2 || obj.tier === 3) out.tier = obj.tier;
+  if (typeof obj.weight === 'number' && Number.isFinite(obj.weight) && obj.weight > 0) {
+    out.weight = Math.min(100, Math.max(1, Math.round(obj.weight)));
+  }
+  if (typeof obj.priceMultiplier === 'number' && Number.isFinite(obj.priceMultiplier) && obj.priceMultiplier >= 0) {
+    out.priceMultiplier = Number(obj.priceMultiplier.toFixed(4));
+  }
+  if (obj.modelMapping && typeof obj.modelMapping === 'object' && !Array.isArray(obj.modelMapping)) {
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(obj.modelMapping as Record<string, unknown>)) {
+      if (typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim()) {
+        cleaned[k.trim()] = v.trim();
+      }
+    }
+    out.modelMapping = cleaned;
+  }
+  return out;
+}
+
+export async function getProviderOverrides(forceRefresh = false): Promise<Record<string, ProviderOverride>> {
+  const cacheKey = 'providerOverrides';
+  if (!forceRefresh) {
+    const cached = getCached<Record<string, ProviderOverride>>(cacheKey);
+    if (cached) return cached;
+  }
+  try {
+    const kv = await getKV();
+    if (kv) {
+      const raw = await withTimeout(kv.get(PREFIX.providerOverrides), 1000, null, 'getProviderOverrides');
+      if (raw) {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const out: Record<string, ProviderOverride> = {};
+          for (const [name, val] of Object.entries(parsed)) {
+            const norm = normalizeProviderOverride(val);
+            if (Object.keys(norm).length > 0) out[name] = norm;
+          }
+          setCached(cacheKey, out);
+          return out;
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[getProviderOverrides] Error:', err);
+  }
+  const empty: Record<string, ProviderOverride> = {};
+  setCached(cacheKey, empty);
+  return empty;
+}
+
+export async function setProviderOverride(
+  providerName: string,
+  patch: ProviderOverride
+): Promise<ProviderOverride> {
+  const kv = await getKV();
+  if (!kv) {
+    throw new Error('KV storage not configured — cannot persist provider settings');
+  }
+  const overrides = await getProviderOverrides(true);
+  const prev = overrides[providerName] || {};
+  const merged = normalizeProviderOverride({ ...prev, ...patch });
+  if (patch.modelMapping && Object.keys(patch.modelMapping).length === 0) {
+    merged.modelMapping = {};
+  }
+  overrides[providerName] = merged;
+  await kv.set(PREFIX.providerOverrides, JSON.stringify(overrides));
+  await bumpGlobalConfigVersion(kv);
+  setCached('providerOverrides', overrides);
+
+  // If this is a custom provider, also mirror fields onto its custom provider record
+  const custom = await getCustomProviders(true);
+  if (custom[providerName]) {
+    custom[providerName] = {
+      ...custom[providerName],
+      ...merged,
+    };
+    await kv.set('admin:custom_providers', JSON.stringify(custom));
+    clearCache('customProviders');
+  }
+
+  try {
+    const { clearProvidersCache } = await import('../providers/resolver');
+    clearProvidersCache();
+  } catch {
+    // ignore
+  }
+  return merged;
+}
+
+// ── Per-Key Metadata (label, enabled, weight, expiresAt, status) ──
+
+function normalizeKeyMeta(raw: unknown): ProviderKeyMeta {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: ProviderKeyMeta = {};
+  if (typeof obj.label === 'string' && obj.label.trim()) out.label = obj.label.trim().slice(0, 80);
+  if (typeof obj.enabled === 'boolean') out.enabled = obj.enabled;
+  if (typeof obj.weight === 'number' && Number.isFinite(obj.weight) && obj.weight > 0) {
+    out.weight = Math.min(100, Math.max(1, Math.round(obj.weight)));
+  }
+  if (typeof obj.expiresAt === 'string' && obj.expiresAt.trim()) {
+    const ts = Date.parse(obj.expiresAt.trim());
+    if (!Number.isNaN(ts)) out.expiresAt = new Date(ts).toISOString();
+  }
+  if (obj.status === 'active' || obj.status === 'exhausted' || obj.status === 'invalid') {
+    out.status = obj.status;
+  }
+  if (typeof obj.statusReason === 'string' && obj.statusReason.trim()) {
+    out.statusReason = obj.statusReason.trim().slice(0, 200);
+  }
+  if (typeof obj.statusUpdatedAt === 'string' && obj.statusUpdatedAt.trim()) {
+    out.statusUpdatedAt = obj.statusUpdatedAt.trim();
+  }
+  return out;
+}
+
+export async function getKeyMetaMap(
+  providerName: string,
+  forceRefresh = false
+): Promise<Record<string, ProviderKeyMeta>> {
+  const cacheKey = `keyMeta:${providerName}`;
+  if (!forceRefresh) {
+    const cached = getCached<Record<string, ProviderKeyMeta>>(cacheKey);
+    if (cached) return cached;
+  }
+  try {
+    const kv = await getKV();
+    if (kv) {
+      const raw = await withTimeout(
+        kv.get(`${PREFIX.keyMeta}${providerName}`),
+        1000,
+        null,
+        `getKeyMetaMap:${providerName}`
+      );
+      if (raw) {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const out: Record<string, ProviderKeyMeta> = {};
+          for (const [hash, val] of Object.entries(parsed)) {
+            const norm = normalizeKeyMeta(val);
+            if (Object.keys(norm).length > 0) out[hash] = norm;
+          }
+          setCached(cacheKey, out);
+          return out;
+        }
+      }
+    }
+  } catch {
+    // ignore and return empty
+  }
+  const empty: Record<string, ProviderKeyMeta> = {};
+  setCached(cacheKey, empty);
+  return empty;
+}
+
+export async function setKeyMeta(
+  providerName: string,
+  keyHash: string,
+  patch: Partial<ProviderKeyMeta> & { clearExpiresAt?: boolean; clearStatusReason?: boolean }
+): Promise<ProviderKeyMeta> {
+  const kv = await getKV();
+  if (!kv) {
+    throw new Error('KV storage not configured — cannot persist key metadata');
+  }
+  const currentMap = { ...(await getKeyMetaMap(providerName, true)) };
+  const prev = currentMap[keyHash] || {};
+  const nextRaw: Record<string, unknown> = { ...prev, ...patch };
+  if (patch.clearExpiresAt || patch.expiresAt === '') delete nextRaw.expiresAt;
+  if (patch.clearStatusReason || patch.status === 'active') delete nextRaw.statusReason;
+  if (patch.label === '') delete nextRaw.label;
+  if (patch.status && patch.status !== prev.status) {
+    nextRaw.statusUpdatedAt = new Date().toISOString();
+  }
+  const normalized = normalizeKeyMeta(nextRaw);
+  if (Object.keys(normalized).length > 0) {
+    currentMap[keyHash] = normalized;
+  } else {
+    delete currentMap[keyHash];
+  }
+  await kv.set(`${PREFIX.keyMeta}${providerName}`, JSON.stringify(currentMap));
+  setCached(`keyMeta:${providerName}`, currentMap);
+  try {
+    const { updateMemoryKeyMeta } = await import('../relay/key-pool');
+    updateMemoryKeyMeta(providerName, currentMap);
+  } catch {
+    // ignore
+  }
+  return normalized;
+}
+
+export async function deleteKeyMeta(providerName: string, keyHash: string): Promise<void> {
+  const kv = await getKV();
+  if (!kv) return;
+  const currentMap = { ...(await getKeyMetaMap(providerName, true)) };
+  if (!(keyHash in currentMap)) return;
+  delete currentMap[keyHash];
+  await kv.set(`${PREFIX.keyMeta}${providerName}`, JSON.stringify(currentMap));
+  setCached(`keyMeta:${providerName}`, currentMap);
+  try {
+    const { updateMemoryKeyMeta } = await import('../relay/key-pool');
+    updateMemoryKeyMeta(providerName, currentMap);
   } catch {
     // ignore
   }
@@ -1333,18 +1550,31 @@ export async function exportBackupData(): Promise<Record<string, any>> {
   };
 
   // 3. Fetch global configurations
-  const [quota, modelAliases, priorityRules, webhooks] = await Promise.all([
+  const [quota, modelAliases, priorityRules, webhooks, providerOverrides] = await Promise.all([
     getCustomQuota(),
     getModelAliasConfig(true),
     getPriorityRules(true),
     getWebhookSettings(),
+    getProviderOverrides(true),
     fetchBatch(),
   ]);
+
+  const keyMetaPayload: Record<string, Record<string, ProviderKeyMeta>> = {};
+  await Promise.all(
+    allProviderNames.map(async (name) => {
+      try {
+        const meta = await getKeyMetaMap(name, true);
+        if (Object.keys(meta).length > 0) keyMetaPayload[name] = meta;
+      } catch { /* ignore */ }
+    })
+  );
 
   return {
     version: 1,
     exportedAt: new Date().toISOString(),
     customProviders,
+    providerOverrides,
+    keyMeta: keyMetaPayload,
     keys: keysPayload,
     fallbacks: fallbacksPayload,
     quota,
@@ -1373,7 +1603,7 @@ function validateCustomProviders(customProviders: any): Record<string, ProviderC
     if (typeof val.baseUrl !== 'string' || !val.baseUrl.startsWith('https://')) continue;
     if (!Array.isArray(val.modelPrefixes) || val.modelPrefixes.length === 0) continue;
     if (!val.modelPrefixes.every((p: any) => typeof p === 'string' && p.trim())) continue;
-    if (!['openai', 'anthropic', 'azure'].includes(val.headerFormat)) continue;
+    if (!['openai', 'anthropic', 'azure', 'gemini'].includes(val.headerFormat)) continue;
 
     // Normalizing and building valid config
     const config: ProviderConfig = {
@@ -1381,7 +1611,7 @@ function validateCustomProviders(customProviders: any): Record<string, ProviderC
       displayName: val.displayName.trim(),
       baseUrl: val.baseUrl.trim(),
       modelPrefixes: val.modelPrefixes.map((p: string) => p.trim()),
-      headerFormat: val.headerFormat as 'openai' | 'anthropic' | 'azure',
+      headerFormat: val.headerFormat as 'openai' | 'anthropic' | 'azure' | 'gemini',
       envKeyField: typeof val.envKeyField === 'string' ? val.envKeyField.trim() : `${val.name.toUpperCase()}_KEYS`,
       envBaseUrlField: typeof val.envBaseUrlField === 'string' ? val.envBaseUrlField.trim() : undefined,
       userAgent: typeof val.userAgent === 'string' ? val.userAgent.trim() : undefined,
@@ -1389,6 +1619,10 @@ function validateCustomProviders(customProviders: any): Record<string, ProviderC
         ? val.models.filter((m: any) => m && typeof m === 'object' && typeof m.id === 'string' && typeof m.displayName === 'string') 
         : [],
       modelMapping: val.modelMapping && typeof val.modelMapping === 'object' && !Array.isArray(val.modelMapping) ? val.modelMapping : undefined,
+      ...(typeof val.enabled === 'boolean' ? { enabled: val.enabled } : {}),
+      ...(val.tier === 1 || val.tier === 2 || val.tier === 3 ? { tier: val.tier } : {}),
+      ...(typeof val.weight === 'number' && Number.isFinite(val.weight) && val.weight > 0 ? { weight: val.weight } : {}),
+      ...(typeof val.priceMultiplier === 'number' && Number.isFinite(val.priceMultiplier) && val.priceMultiplier >= 0 ? { priceMultiplier: val.priceMultiplier } : {}),
       isCustom: true,
     };
     validated[val.name] = config;
@@ -1427,6 +1661,29 @@ export async function importBackupData(data: Record<string, any>): Promise<void>
       clearProvidersCache();
     } catch {
       // ignore
+    }
+  }
+
+  // 1b. Restore provider overrides & key metadata if present
+  if ('providerOverrides' in data) {
+    if (data.providerOverrides && typeof data.providerOverrides === 'object' && !Array.isArray(data.providerOverrides)) {
+      const normalizedOverrides: Record<string, ProviderOverride> = {};
+      for (const [pName, val] of Object.entries(data.providerOverrides)) {
+        const norm = normalizeProviderOverride(val);
+        if (Object.keys(norm).length > 0) normalizedOverrides[pName] = norm;
+      }
+      await kv.set(PREFIX.providerOverrides, JSON.stringify(normalizedOverrides));
+    } else {
+      await kv.del(PREFIX.providerOverrides);
+    }
+    clearCache('providerOverrides');
+  }
+  if ('keyMeta' in data && data.keyMeta && typeof data.keyMeta === 'object' && !Array.isArray(data.keyMeta)) {
+    for (const [pName, metaMap] of Object.entries(data.keyMeta)) {
+      if (metaMap && typeof metaMap === 'object' && !Array.isArray(metaMap)) {
+        await kv.set(`${PREFIX.keyMeta}${pName}`, JSON.stringify(metaMap));
+        clearCache(`keyMeta:${pName}`);
+      }
     }
   }
 

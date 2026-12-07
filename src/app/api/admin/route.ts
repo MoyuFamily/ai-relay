@@ -4,6 +4,7 @@
 
 import { NextRequest } from 'next/server';
 import { getKeyPoolStats, initAllKeyPools } from '@/lib/relay';
+import { getFailoverStatsSummary } from '@/lib/relay/failover-stats';
 import { requireAdminAuth } from '@/lib/admin';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { getUsageSamplingInfo } from '@/lib/usage/storage/kv-storage';
@@ -38,13 +39,14 @@ export async function GET(request: NextRequest) {
   await initAllKeyPools(allProviders, forceRefresh);
   const providerStats = getKeyPoolStats();
 
-  // Fire all 4 KV queries in parallel instead of sequential awaits
-  const [globalUsage, monthlyUsage, quota, errorStats, keyErrors] = await Promise.all([
+  // Fire all KV queries in parallel instead of sequential awaits
+  const [globalUsage, monthlyUsage, quota, errorStats, keyErrors, failoverStats] = await Promise.all([
     usageStorage.getGlobalUsage(),
     usageStorage.getMonthlyUsage(),
     usageStorage.checkQuota(),
     usageStorage.getErrorStats(),
     usageStorage.getKeyErrors(),
+    getFailoverStatsSummary(),
   ]);
 
   const providers = Object.entries(allProviders).map(([name, config]) => {
@@ -56,6 +58,11 @@ export async function GET(request: NextRequest) {
       availableKeys: stats?.available || 0,
       configured: config.envKeyField ? (!!process.env[config.envKeyField] || (stats?.total ? stats.total > 0 : false)) : (stats?.total ? stats.total > 0 : false),
       isCustom: config.isCustom || false,
+      enabled: config.enabled !== false,
+      tier: config.tier ?? 2,
+      weight: config.weight ?? 1,
+      priceMultiplier: config.priceMultiplier,
+      modelMapping: config.modelMapping,
       modelPrefixes: config.modelPrefixes,
       models: config.models || [],
       envKeyField: config.envKeyField,
@@ -98,6 +105,7 @@ export async function GET(request: NextRequest) {
     status: 'ok',
     timestamp: new Date().toISOString(),
     providers: providersWithErrors,
+    failoverStats,
     usage: {
       ...(globalUsage || { requests: 0, tokens: 0, promptTokens: 0, completionTokens: 0, providers: {} }),
       sampling: usageSampling,

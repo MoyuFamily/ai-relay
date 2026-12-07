@@ -2,6 +2,28 @@
 // AI API Relay — Provider Types (Unified)
 // ============================================================
 
+export type ProviderTier = 1 | 2 | 3;
+
+export type ProviderKeyStatus = 'active' | 'exhausted' | 'invalid';
+
+export interface ProviderKeyMeta {
+  label?: string;                  // User-defined tag, e.g. "公益站A-主号"
+  enabled?: boolean;               // Default true; disabled keys are skipped in rotation
+  weight?: number;                 // Relative weight (>= 1, default 1)
+  expiresAt?: string;              // ISO timestamp; expired keys are skipped
+  status?: ProviderKeyStatus;      // 'active' (default) | 'exhausted' (402/quota) | 'invalid' (401)
+  statusReason?: string;           // Human-readable reason for non-active status
+  statusUpdatedAt?: string;        // ISO timestamp of last status transition
+}
+
+export interface ProviderOverride {
+  enabled?: boolean;
+  tier?: ProviderTier;
+  weight?: number;
+  priceMultiplier?: number;
+  modelMapping?: Record<string, string>;
+}
+
 /**
  * Unified provider configuration.
  * All providers follow this shape — no special cases.
@@ -20,6 +42,10 @@ export interface ProviderConfig {
   fallbackProvider?: string;       // Fallback provider name when this one fails (single, legacy)
   fallbackProviders?: string[];    // Chain of fallback providers (tried in order, supersede fallbackProvider)
   isCustom?: boolean;              // Distinguish custom KV providers from static ones
+  enabled?: boolean;               // Default true; disabled providers are excluded from routing
+  tier?: ProviderTier;             // 1 = cheap/promo/free, 2 = regular (default), 3 = official/backup
+  weight?: number;                 // Relative load weight within the same tier (default 1)
+  priceMultiplier?: number;        // Relative price multiplier vs official (e.g. 0.2 = 20%, 1.0 = official)
 }
 
 /**
