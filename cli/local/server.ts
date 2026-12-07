@@ -79,6 +79,31 @@ function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1';
 }
 
+function logRelayTraffic(entry: {
+  method: string;
+  path: string;
+  model: string;
+  provider: string;
+  status: number;
+  latencyMs: number;
+  stream?: boolean;
+}): void {
+  const ts = new Date().toTimeString().slice(0, 8);
+  const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
+  const ok = entry.status >= 200 && entry.status < 300;
+  const statusStr = useColor
+    ? ok
+      ? `\x1b[32m${entry.status}\x1b[0m`
+      : entry.status === 429
+        ? `\x1b[33m${entry.status}\x1b[0m`
+        : `\x1b[31m${entry.status}\x1b[0m`
+    : String(entry.status);
+  const streamTag = entry.stream ? ' [stream]' : '';
+  console.log(
+    `[${ts}] ${entry.method} ${entry.path}  ${entry.model} -> ${entry.provider} (${statusStr})  ${entry.latencyMs}ms${streamTag}`
+  );
+}
+
 function readNodeRequestBody(req: http.IncomingMessage, maxBytes = 10 * 1024 * 1024): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -408,6 +433,16 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
           clientAbortController.signal
         );
 
+        logRelayTraffic({
+          method: 'POST',
+          path: '/v1beta/models',
+          model: parsedAction.model,
+          provider: provider.name,
+          status: response.status,
+          latencyMs: Date.now() - startTime,
+          stream: parsedAction.isStream,
+        });
+
         if (parsedAction.isStream && response.ok && response.body) {
           const outStream = geminiTranslatedFromOpenAI
             ? transformOpenAIStreamToGeminiSSE(response.body, { abortUpstream })
@@ -551,6 +586,15 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
           clientAbortController.signal
         );
         const latencyMs = Date.now() - startTime;
+        logRelayTraffic({
+          method: 'POST',
+          path: url.pathname,
+          model: body.model,
+          provider: provider.name,
+          status: response.status,
+          latencyMs,
+          stream: Boolean(body.stream),
+        });
 
         if (body.stream && response.ok && response.body) {
           res.writeHead(response.status, {

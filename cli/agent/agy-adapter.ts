@@ -1,0 +1,292 @@
+// ============================================================
+// AI Relay CLI — Antigravity CLI (agy) Agent Adapter
+// ============================================================
+// Safely manages ~/.gemini/antigravity-cli/settings.json:
+//   - modelProvider: "gemini"
+//   - customModelsConfig.customModels:
+//       [{ modelName: "gemini-api://<base_url>/v1beta/models/<model>", label: "<model> (AI Relay)" }]
+// Backs up existing settings to ~/.ai-relay/backups/ before any edit.
+
+import type {
+  AgentAdapter,
+  InstallOptions,
+  InstallResult,
+  DoctorResult,
+  UninstallOptions,
+  UninstallResult,
+} from './adapter';
+import { getHomeDir, getProfileDir, loadProfile } from '../local/profile';
+import * as fs from 'fs';
+import * as path from 'path';
+
+const DEFAULT_AGY_MODELS = [
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'claude-sonnet-5-5',
+  'gpt-6-luna',
+];
+
+const AI_RELAY_LABEL_SUFFIX = ' (AI Relay)';
+
+interface AgyCustomModelEntry {
+  modelName: string;
+  label?: string;
+}
+
+function getAgySettingsPath(): string {
+  return path.join(getHomeDir(), '.gemini', 'antigravity-cli', 'settings.json');
+}
+
+function getBackupDir(): string {
+  const dir = path.join(getProfileDir(), 'backups');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  return dir;
+}
+
+function readJsonFileSafe(filePath: string): Record<string, unknown> {
+  if (!fs.existsSync(filePath)) return {};
+  const raw = fs.readFileSync(filePath, 'utf-8').trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Expected JSON object in ${filePath}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Convert an HTTP(S) relay base URL into Antigravity's `gemini-api://<host>/v1beta`
+ * modelName base format.
+ */
+export function buildAgyGeminiModelName(relayUrl: string, modelId: string): string {
+  const clean = relayUrl
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/v1beta$/i, '')
+    .replace(/\/v1$/i, '');
+  return `gemini-api://${clean}/v1beta/models/${modelId}`;
+}
+
+function isAiRelayEntry(entry: AgyCustomModelEntry): boolean {
+  return Boolean(
+    entry &&
+      typeof entry.modelName === 'string' &&
+      (entry.label?.endsWith(AI_RELAY_LABEL_SUFFIX) ||
+        entry.modelName.includes('127.0.0.1:3147/v1beta/models/'))
+  );
+}
+
+export class AgyAdapter implements AgentAdapter {
+  id = 'agy' as const;
+  label = 'Antigravity CLI (agy)';
+
+  async detect(): Promise<{ installed: boolean; configPath?: string }> {
+    const configPath = getAgySettingsPath();
+    const dir = path.dirname(configPath);
+    return {
+      installed: fs.existsSync(configPath) || fs.existsSync(dir),
+      configPath: fs.existsSync(configPath) ? configPath : undefined,
+    };
+  }
+
+  async install(options: InstallOptions): Promise<InstallResult> {
+    const configPath = getAgySettingsPath();
+    const models = options.models && options.models.length > 0 ? options.models : DEFAULT_AGY_MODELS;
+
+    let settings: Record<string, unknown> = {};
+    try {
+      settings = readJsonFileSafe(configPath);
+    } catch (err) {
+      return {
+        success: false,
+        message: `Failed to parse ${configPath}: ${(err as Error).message}`,
+      };
+    }
+
+    const existingCustomCfg =
+      settings.customModelsConfig && typeof settings.customModelsConfig === 'object'
+        ? (settings.customModelsConfig as Record<string, unknown>)
+        : {};
+    const existingList = Array.isArray(existingCustomCfg.customModels)
+      ? (existingCustomCfg.customModels as AgyCustomModelEntry[])
+      : [];
+
+    // Keep user's non-AI-Relay custom models, replace previous AI Relay entries cleanly
+    const preserved = existingList.filter((item) => !isAiRelayEntry(item));
+    const relayEntries: AgyCustomModelEntry[] = models.map((modelId) => ({
+      modelName: buildAgyGeminiModelName(options.localRelayUrl, modelId),
+      label: `${modelId}${AI_RELAY_LABEL_SUFFIX}`,
+    }));
+
+    const nextSettings: Record<string, unknown> = {
+      ...settings,
+      modelProvider: 'gemini',
+      customModelsConfig: {
+        ...existingCustomCfg,
+        customModels: [...preserved, ...relayEntries],
+      },
+    };
+
+    if (options.dryRun) {
+      return {
+        success: true,
+        configPath,
+        message: `Would update ${configPath}:\n${JSON.stringify({ modelProvider: 'gemini', customModelsConfig: nextSettings.customModelsConfig }, null, 2)}`,
+      };
+    }
+
+    let backupPath: string | undefined;
+    if (fs.existsSync(configPath)) {
+      backupPath = path.join(getBackupDir(), `agy-settings.json.backup.${Date.now()}`);
+      fs.copyFileSync(configPath, backupPath);
+    } else {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+    }
+
+    fs.writeFileSync(configPath, `${JSON.stringify(nextSettings, null, 2)}\n`, { mode: 0o600 });
+
+    return {
+      success: true,
+      configPath,
+      message:
+        `✅ Configured Antigravity CLI (agy) in ${configPath}\n` +
+        `   modelProvider = "gemini" (${relayEntries.length} AI Relay models registered)\n` +
+        (backupPath ? `   Backup: ${backupPath}\n` : '') +
+        `   Launch with: airelay run agy  (or export GEMINI_API_KEY="${options.relayKey}" && agy)`,
+    };
+  }
+
+  async doctor(): Promise<DoctorResult> {
+    const configPath = getAgySettingsPath();
+    const profile = await loadProfile().catch(() => null);
+    const expectedBaseUrl = `http://${profile?.listenHost || '127.0.0.1'}:${profile?.listenPort || 3147}`;
+    const checks: DoctorResult['checks'] = [];
+
+    const hasFile = fs.existsSync(configPath);
+    checks.push({
+      name: 'Antigravity CLI settings.json',
+      status: hasFile ? 'pass' : 'warn',
+      message: hasFile
+        ? `Found ${configPath}`
+        : `Not found (${configPath}). Run "airelay agent:install agy" first.`,
+    });
+
+    if (hasFile) {
+      try {
+        const settings = readJsonFileSafe(configPath);
+        const isGeminiProvider = settings.modelProvider === 'gemini';
+        checks.push({
+          name: 'modelProvider = "gemini"',
+          status: isGeminiProvider ? 'pass' : 'warn',
+          message: isGeminiProvider
+            ? 'modelProvider is set to "gemini"'
+            : `Current modelProvider is ${JSON.stringify(settings.modelProvider ?? '(unset)')}; run "airelay agent:install agy"`,
+        });
+
+        const customCfg = (settings.customModelsConfig || {}) as Record<string, unknown>;
+        const list = Array.isArray(customCfg.customModels) ? (customCfg.customModels as AgyCustomModelEntry[]) : [];
+        const relayModels = list.filter(isAiRelayEntry);
+        checks.push({
+          name: 'AI Relay customModels entries',
+          status: relayModels.length > 0 ? 'pass' : 'warn',
+          message:
+            relayModels.length > 0
+              ? `Found ${relayModels.length} AI Relay model(s) in customModelsConfig`
+              : 'No AI Relay models configured; run "airelay agent:install agy"',
+        });
+      } catch (err) {
+        checks.push({
+          name: 'Parse settings.json',
+          status: 'fail',
+          message: `Invalid JSON: ${(err as Error).message}`,
+        });
+      }
+    }
+
+    checks.push({
+      name: 'GEMINI_API_KEY environment variable',
+      status: process.env.GEMINI_API_KEY ? 'pass' : 'warn',
+      message: process.env.GEMINI_API_KEY
+        ? 'GEMINI_API_KEY is set in current shell'
+        : 'Not set in shell (launch via "airelay run agy" to inject automatically)',
+    });
+
+    try {
+      const res = await fetch(`${expectedBaseUrl}/health`, { signal: AbortSignal.timeout(2500) });
+      checks.push({
+        name: 'Local relay reachability',
+        status: res.ok ? 'pass' : 'warn',
+        message: res.ok
+          ? `${expectedBaseUrl}/health responded HTTP ${res.status}`
+          : `${expectedBaseUrl}/health returned HTTP ${res.status}`,
+      });
+    } catch {
+      checks.push({
+        name: 'Local relay reachability',
+        status: 'warn',
+        message: `Local relay not running at ${expectedBaseUrl} — start with "airelay start -d"`,
+      });
+    }
+
+    return {
+      ok: checks.every((c) => c.status === 'pass'),
+      checks,
+    };
+  }
+
+  async uninstall(options?: UninstallOptions): Promise<UninstallResult> {
+    const configPath = getAgySettingsPath();
+    if (!fs.existsSync(configPath)) {
+      return { success: false, message: `Antigravity CLI settings not found at ${configPath}` };
+    }
+
+    const settings = readJsonFileSafe(configPath);
+    const customCfg =
+      settings.customModelsConfig && typeof settings.customModelsConfig === 'object'
+        ? { ...(settings.customModelsConfig as Record<string, unknown>) }
+        : null;
+    const list = Array.isArray(customCfg?.customModels) ? (customCfg!.customModels as AgyCustomModelEntry[]) : [];
+    const remaining = list.filter((item) => !isAiRelayEntry(item));
+
+    if (remaining.length === list.length && settings.modelProvider !== 'gemini') {
+      return { success: false, message: 'No AI Relay configuration found in ~/.gemini/antigravity-cli/settings.json' };
+    }
+
+    const nextSettings: Record<string, unknown> = { ...settings };
+    if (customCfg) {
+      if (remaining.length > 0) {
+        nextSettings.customModelsConfig = { ...customCfg, customModels: remaining };
+      } else {
+        delete customCfg.customModels;
+        if (Object.keys(customCfg).length > 0) {
+          nextSettings.customModelsConfig = customCfg;
+        } else {
+          delete nextSettings.customModelsConfig;
+        }
+      }
+    }
+    if (remaining.length === 0 && nextSettings.modelProvider === 'gemini') {
+      delete nextSettings.modelProvider;
+    }
+
+    if (options?.dryRun) {
+      return {
+        success: true,
+        message: `Would remove AI Relay customModels entries from ${configPath}`,
+      };
+    }
+
+    const backupPath = path.join(getBackupDir(), `agy-settings.json.uninstall.${Date.now()}`);
+    fs.copyFileSync(configPath, backupPath);
+    fs.writeFileSync(configPath, `${JSON.stringify(nextSettings, null, 2)}\n`, { mode: 0o600 });
+
+    return {
+      success: true,
+      backupPath,
+      message: `✅ Removed AI Relay settings from ${configPath}\n   Backup: ${backupPath}`,
+    };
+  }
+}
