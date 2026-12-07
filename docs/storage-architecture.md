@@ -12,7 +12,7 @@ AI Relay 在不引入外部重型中间件的前提下，针对不同部署平�
 | **Vercel Serverless** | 设置了 `UPSTASH_REDIS_REST_*` 或 `KV_REST_API_*` | `@vercel/kv`（Upstash Redis REST） | `KVUsageStorage`（内存环形缓冲聚合 + Lua 脚本） | `KVRequestLogStore`（Redis `SCAN` + `MGET`） |
 | **自部署 — 单机持久化磁盘** | 设置了 `RELAY_STORAGE_PATH` / `RELAY_DATA_DIR`，或非云端 `NODE_ENV=production` 默认状态 | `FileKVAdapter`（`./data/kv-store.json`） | `KVUsageStorage`（直写内存态 + 40ms 防抖原子落盘，默认全量精确统计） | `KVRequestLogStore`（持久化至本地磁盘，自动 TTL 淘汰） |
 | **自部署 — 多实例 PostgreSQL** | 非 Vercel/CF 环境设置了 `DATABASE_URL=postgres://...` | `PostgresKVAdapter` + `PostgresConfigStore`（`kv_store` JSONB 表） | `PostgresUsageStorage`（关系型表实时原子累加） | `PostgresRequestLogStore`（Drizzle ORM + 自动条数裁剪） |
-| **本地 CLI (`airelay`)** | `airelay local:start` | `SnapshotConfigStore`（云端快照同步 / 本地 JSON / 环境变量） | 内存批量缓冲并定时上报 `/api/local/usage/batch` | 本机标准输出与状态统计 |
+| **本地 CLI (`airelay`)** | `airelay start [-d]` / `local:start` | `SnapshotConfigStore`（云端快照同步 / 本地 JSON / 环境变量） | 内存批量缓冲并定时上报 `/api/local/usage/batch` | 本机日志（`~/.ai-relay/logs/relay.log`）与单行彩色终端输出 |
 | **本地开发 / 单元测试** | `NODE_ENV=development` 或 `test` | `createMemoryMockKV()`（进程内内存模拟） | `KVUsageStorage`（基于内存模拟 KV） | `MemoryRequestLogStore` |
 
 > 在 `next build` 静态构建阶段（`NEXT_PHASE === 'phase-production-build'`），存储工厂会自动跳过本地文件创建与外部数据库连接，确保 CI/CD 在无真实数据库的构建环境下零阻塞通过。
@@ -43,5 +43,5 @@ AI Relay 在不引入外部重型中间件的前提下，针对不同部署平�
 ## 3. 跨平台平滑迁移（备份与恢复）
 
 无论使用哪种部署形态，都可以在 `/admin` 后台的 **辅助工具 (Tools)** 页面执行：
-1. **配置备份导出 / 导入**（`/api/admin/backup`）：完整迁移自定义 Provider、API Key 池、模型别名、优先级规则、Fallback 链、配额与 Webhook 配置。
+1. **配置备份导出 / 导入**（`/api/admin/backup`）：完整迁移自定义 Provider、站点覆盖属性（`admin:provider_overrides`：`enabled` / `tier` / `weight` / `priceMultiplier` / `modelMapping`）、API Key 池与单 Key 元数据（`admin:key_meta:{provider}`：`label` / `enabled` / `weight` / `expiresAt` / `status`）、模型别名、优先级规则、Fallback 链、配额与 Webhook 配置。自动兜底统计（`stats:failover:*`）同样复用统一 KV 抽象，四套存储后端均无需额外 DDL 迁移。
 2. **统计数据导出 / 导入**（`/api/admin/backup/stats`）：导出历史每日用量、Provider 维度明细、日报与错误统计；导入时不仅写入当前 KV 后端，在 Cloudflare D1 或自部署 PostgreSQL 模式下还会自动同步回填关系型 `daily_usage` 表，保证趋势图表无缝衔接。

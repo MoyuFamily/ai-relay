@@ -55,7 +55,8 @@ airelay --help
 | `airelay connect <url> --code <CODE>` | 一行命令绑定云端/自部署后台、同步配置、启动守护并检测本机 `cc` / `codex` / `agy` |
 | `airelay login [cloud-url]` | 浏览器设备授权码登录云端后台（`local:start` / `local:status` 保留兼容） |
 
-`airelay local:start` 支持的参数：
+`airelay start`（以及兼容别名 `local:start`）支持的参数：
+- `-d, --daemon`：后台守护进程模式运行（PID 写入 `~/.ai-relay/relay.pid`，日志输出至 `~/.ai-relay/logs/relay.log`）
 - `-c, --config <source>`：指定本地 JSON 配置文件路径或远程快照 URL
 - `-p, --port <port>`：自定义监听端口（默认 `3147`）
 - `--host <host>`：自定义监听地址（默认 `127.0.0.1`；若设为 `0.0.0.0` 请务必配置 `RELAY_API_KEY`）
@@ -115,14 +116,22 @@ airelay local:start
 
 ### 方式 4：绑定云端 / 自部署实例同步配置（推荐已有后台用户）
 
-远端实例只要配置了 `RELAY_API_KEY`（或单独设置了 `DEVICE_TOKEN_SECRET`）即可开箱支持设备绑定：
+**推荐方式（v3.3.0 一行接入）**：在已部署后台进入 `/admin/local-relay`，点击 **Generate Connect Command** 生成 10 分钟一次性接入码，在本机终端直接执行：
+
+```bash
+npx @moyutech/airelay connect https://your-relay.example.com --code AR-XXXX-XXXX
+```
+
+该命令会自动完成：**设备绑定 → 同步全部中转站与密钥 → 启动本地后台守护 → 自动检测本机 `cc` / `codex` / `agy`**。
+
+也支持传统的浏览器设备码登录：
 
 ```bash
 # 1. 发起设备绑定，按终端提示打开浏览器并输入 Admin Key 批准设备
 airelay login https://your-relay.example.com
 
-# 2. 启动本机服务（每 30 秒检查配置版本并热更新，每 60 秒上报心跳与聚合用量）
-airelay local:start
+# 2. 后台启动本机服务（每 30 秒检查配置版本并热更新，每 60 秒上报心跳与聚合用量）
+airelay start -d
 ```
 
 > 默认自动同步上游 Provider Key；如服务端希望禁止向本地设备下发明文 Key，可直接在 `/admin` → **辅助工具 → 运行时配置** 中关闭「允许本地 CLI 同步上游密钥」（或设置环境变量 `ALLOW_LOCAL_KEY_SYNC=false`）。也可以访问后台的 `/admin/local-relay` 页面查看当前在线设备列表与最近心跳时间。
@@ -142,11 +151,13 @@ airelay local:start
 ## 4. 本地目录与安全模型
 
 - **Profile 路径**：`~/.ai-relay/config.json`（权限 `0600`，保存 `deviceName`、`listenHost`、`listenPort` 以及可选的 `cloudUrl` / `deviceId` / `deviceToken`）。
-- **备份目录**：`~/.ai-relay/backups/`（执行 `agent:install` 修改客户端配置前自动生成备份）。
+- **本地多中转配置**：`~/.ai-relay/relay-config.json`（由 `airelay init` / `airelay add` 管理，支持为每个站点配置 `tier`、`weight`、`priceMultiplier`、`modelMapping` 与 `enabled`）。
+- **守护进程与日志**：`~/.ai-relay/relay.pid` 与 `~/.ai-relay/logs/relay.log`（超过 5MB 自动轮转，通过 `airelay logs -f` 实时查看带颜色的转发与故障转移日志）。
+- **备份目录**：`~/.ai-relay/backups/`（执行 `agent:install` / `agent:uninstall` 修改客户端配置前自动生成带时间戳备份）。
 - **请求鉴权**：
   - 当监听回环地址（`127.0.0.1` / `localhost` / `::1`）且未设置 `RELAY_API_KEY` 时，允许本机工具免密或使用任意占位 Key 直接调用。
-  - 若设置了 `RELAY_API_KEY`，或将 `--host` 暴露到非回环网卡（如 `0.0.0.0`），服务端会强制校验 `Authorization: Bearer <RELAY_API_KEY>` 或 `X-API-Key`。
-- **云端同步安全**：`/api/local/config/version` 与 `/api/local/config/snapshot` 均要求有效的设备令牌（`deviceToken`）或 Admin 密钥鉴权，且设备授权码仅允许一次性换取令牌。
+  - 若设置了 `RELAY_API_KEY`，或将 `--host` 暴露到非回环网卡（如 `0.0.0.0`），服务端会强制校验 `Authorization: Bearer <key>`、`X-API-Key` 或 `x-goog-api-key` / `?key=`。
+- **云端同步安全**：`/api/local/config/version` 与 `/api/local/config/snapshot` 均要求有效的设备令牌（`deviceToken`）或 Admin 密钥鉴权，设备授权码与 `connect-code` 均强制一次性消费。
 
 ---
 
@@ -176,35 +187,57 @@ curl http://127.0.0.1:3147/v1/messages \
 curl http://127.0.0.1:3147/v1/responses \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-6.2-sol","input":"Hello!"}'
+
+# 6. 测试 Gemini Native API (/v1beta，供 Antigravity CLI / Gemini SDK 使用)
+curl "http://127.0.0.1:3147/v1beta/models/gemini-4-argon:generateContent" \
+  -H "Content-Type: application/json" \
+  -H "x-goog-api-key: local-relay" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"Hello!"}]}]}'
 ```
 
 ---
 
-## 6. 接入本地 AI 编程工具
+## 6. 接入本地 AI 编程工具（Claude Code / Codex / Antigravity）
 
-### Codex CLI（自动配置）
+### 方式 A：零污染一键启动（推荐，绝不改动 `~/.zshrc` 或全局配置）
 
 ```bash
-# 预览变更
-airelay agent:install codex --dry-run
+# 若本地网关未运行，会自动以守护进程模式拉起，并仅向当前子进程注入环境变量
+airelay run cc                     # Claude Code (/v1/messages)
+airelay run codex                  # Codex CLI (/v1/responses)
+airelay run agy                    # Antigravity CLI (/v1beta Gemini Native)
 
-# 写入 ~/.codex/config.toml 并自动备份原文件
-airelay agent:install codex
-
-# 诊断配置状态
-airelay agent:doctor codex
+# 也可直连云端 / VPS 实例，无需启动本地网关：
+airelay run cc --cloud https://your-relay.example.com --key YOUR_ACCESS_KEY
 ```
 
-### Claude Code / OpenAI SDK 工具（环境变量接入）
+### 方式 B：持久化配置（写入客户端原生配置文件，自动备份 + 一键体检/卸载）
 
 ```bash
-# Claude Code
-export ANTHROPIC_BASE_URL="http://127.0.0.1:3147"
-export ANTHROPIC_API_KEY="local-relay"
+# 1. Claude Code（写入 ~/.claude/settings.json 的 env 块）
+airelay agent:install cc
+airelay agent:doctor cc
 
-# 任意兼容 OpenAI SDK 的客户端
-export OPENAI_BASE_URL="http://127.0.0.1:3147/v1"
-export OPENAI_API_KEY="local-relay"
+# 2. Codex CLI（写入 ~/.codex/config.toml 的 [model_providers.ai-relay-local]）
+airelay agent:install codex
+airelay agent:doctor codex
+
+# 3. Antigravity CLI（写入 ~/.gemini/antigravity-cli/settings.json 的 modelProvider 与 customModelsConfig）
+airelay agent:install agy
+airelay agent:doctor agy
+
+# 均支持 --dry-run 预览、--cloud <url> 直连云端，以及无损移除：
+airelay agent:uninstall <cc | codex | agy>
+```
+
+### 方式 C：多中转日常运维（快速添站 / 测速 / 查余额 / 开机自启）
+
+```bash
+airelay add                        # 粘贴任意中转站 URL + sk- Key / Cherry Studio 链接 / NewAPI JSON
+airelay test [model]               # 并发测试所有中转站连通性与 TTFT 首字延迟
+airelay balance                    # 统一查看 NewAPI/OneAPI、OpenRouter、DeepSeek、SiliconFlow 剩余额度
+airelay service install            # 注册 macOS launchd / Linux systemd --user 开机自启
+airelay logs -f                    # 实时查看单行彩色转发与自动故障转移日志
 ```
 
 ---
