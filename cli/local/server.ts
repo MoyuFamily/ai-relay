@@ -13,7 +13,17 @@ import { clearProvidersCache, getAllProviders } from '../../src/lib/providers';
 import { relayRequest } from '../../src/lib/relay/relay';
 import { collectPassthroughHeaders } from '../../src/lib/relay/passthrough';
 import { transformAnthropicMessageToOpenAIChat, transformOpenAIToAnthropic } from '../../src/lib/relay/transform';
-import { getKeyPool, getKeyPoolStats, initAllKeyPools, validateAuth, validateContentLengthHeader, validateRequestSize } from '../../src/lib/relay';
+import {
+  getKeyPool,
+  getKeyPoolStats,
+  initAllKeyPools,
+  validateAuth,
+  validateContentLengthHeader,
+  validateRequestSize,
+  parseGeminiModelAction,
+  transformOpenAIToGemini,
+  transformOpenAIStreamToGeminiSSE,
+} from '../../src/lib/relay';
 import { RelayError } from '../../src/lib/errors';
 import { resolveConfigSource } from '../lib/config-resolver';
 import pkg from '../../package.json';
@@ -199,7 +209,7 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
     // CORS preflight support for local browser tools
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Request-ID');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta, X-Request-ID');
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -313,6 +323,177 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
       } catch (err) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { type: 'server_error', message: (err as Error).message } }));
+      }
+      return;
+    }
+
+    // Gemini native model list: GET /v1beta/models
+    if (req.method === 'GET' && url.pathname === '/v1beta/models') {
+      const providers = await getAllProviders();
+      const seen = new Set<string>();
+      const models: Array<Record<string, unknown>> = [];
+      for (const provider of Object.values(providers)) {
+        for (const m of provider.models || []) {
+          if (!m.id || seen.has(m.id)) continue;
+          seen.add(m.id);
+          models.push({
+            name: `models/${m.id}`,
+            displayName: m.displayName || m.id,
+            inputTokenLimit: m.contextWindow || 128000,
+            outputTokenLimit: m.maxOutput || 65536,
+            supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+          });
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ models }));
+      return;
+    }
+
+    // Gemini native protocol: POST /v1beta/models/{model}:generateContent | :streamGenerateContent
+    if (req.method === 'POST' && url.pathname.startsWith('/v1beta/models/')) {
+      const rawAction = url.pathname.slice('/v1beta/models/'.length);
+      const parsedAction = parseGeminiModelAction(rawAction);
+      if (!parsedAction) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: `Unsupported Gemini model action: ${rawAction}. Expected {model}:generateContent or {model}:streamGenerateContent.`,
+              status: 'INVALID_ARGUMENT',
+            },
+          })
+        );
+        return;
+      }
+
+      const startTime = Date.now();
+      const clientAbortController = new AbortController();
+      const onResClose = () => {
+        if (!res.writableEnded) clientAbortController.abort();
+      };
+      res.once('close', onResClose);
+
+      try {
+        const headerSizeCheck = validateContentLengthHeader(webHeaders);
+        if (!headerSizeCheck.valid) {
+          throw new RelayError(headerSizeCheck.error || 'Payload too large', 'invalid_request_error', 400);
+        }
+        const rawBody = await readNodeRequestBody(req);
+        const sizeCheck = validateRequestSize(Buffer.byteLength(rawBody, 'utf8'));
+        if (!sizeCheck.valid) {
+          throw new RelayError(sizeCheck.error || 'Payload too large', 'invalid_request_error', 400);
+        }
+
+        let geminiBody: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(rawBody);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('not object');
+          }
+          geminiBody = parsed as Record<string, unknown>;
+        } catch {
+          throw new RelayError('Invalid JSON in request body.', 'invalid_request_error', 400);
+        }
+
+        const userAgent = webHeaders.get('user-agent') || undefined;
+        const passthroughHeaders = collectPassthroughHeaders(webHeaders);
+        const { response, provider, apiKey, geminiTranslatedFromOpenAI, abortUpstream } = await relayRequest(
+          { model: parsedAction.model, stream: parsedAction.isStream, geminiBody },
+          'geminiNative',
+          userAgent,
+          rawBody,
+          passthroughHeaders,
+          clientAbortController.signal
+        );
+
+        if (parsedAction.isStream && response.ok && response.body) {
+          const outStream = geminiTranslatedFromOpenAI
+            ? transformOpenAIStreamToGeminiSSE(response.body, { abortUpstream })
+            : response.body;
+          res.writeHead(response.status, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+            'X-Relay-Provider': provider.name,
+            'X-Relay-Key': apiKey.hash,
+          });
+          const reader = outStream.getReader();
+          let streamBytes = 0;
+          let clientClosed = clientAbortController.signal.aborted;
+          const onStreamAbort = () => {
+            clientClosed = true;
+            reader.cancel().catch(() => {});
+            abortUpstream?.();
+          };
+          if (clientClosed) {
+            onStreamAbort();
+          } else {
+            clientAbortController.signal.addEventListener('abort', onStreamAbort, { once: true });
+          }
+          try {
+            while (!clientClosed) {
+              const { done, value } = await reader.read();
+              if (done || clientClosed) break;
+              if (value) {
+                streamBytes += value.byteLength;
+                if (!res.write(value)) {
+                  await new Promise<void>((resolve) => {
+                    const onDone = () => {
+                      res.off('drain', onDone);
+                      res.off('close', onDone);
+                      res.off('error', onDone);
+                      resolve();
+                    };
+                    res.once('drain', onDone);
+                    res.once('close', onDone);
+                    res.once('error', onDone);
+                  });
+                }
+              }
+            }
+          } finally {
+            clientAbortController.signal.removeEventListener('abort', onStreamAbort);
+            if (!res.writableEnded) res.end();
+          }
+          if (isCloudConnected) {
+            recordLocalUsage({
+              provider: provider.name,
+              model: parsedAction.model,
+              apiKeyHash: apiKey.hash,
+              statusCode: response.status,
+              promptTokens: Math.max(1, Math.ceil(rawBody.length / 4)),
+              completionTokens: Math.max(1, Math.round(streamBytes / 20)),
+              latencyMs: Date.now() - startTime,
+              isStream: true,
+            });
+          }
+          return;
+        }
+
+        let responseText = await response.text();
+        if (response.ok && geminiTranslatedFromOpenAI) {
+          try {
+            responseText = JSON.stringify(transformOpenAIToGemini(JSON.parse(responseText)));
+          } catch {
+            // Forward non-JSON body as-is
+          }
+        }
+        res.writeHead(response.status, {
+          'Content-Type': response.headers.get('content-type') || 'application/json',
+          'X-Relay-Provider': provider.name,
+          'X-Relay-Key': apiKey.hash,
+        });
+        res.end(responseText);
+      } catch (err) {
+        if (res.writableEnded || clientAbortController.signal.aborted) return;
+        const status = err instanceof RelayError ? err.status : 500;
+        const msg = err instanceof Error ? err.message : 'Internal server error';
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: status, message: msg, status: status === 400 ? 'INVALID_ARGUMENT' : 'INTERNAL' } }));
+      } finally {
+        res.off('close', onResClose);
       }
       return;
     }

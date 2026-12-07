@@ -9,6 +9,7 @@ const DEFAULT_ALLOW_HEADERS = [
   'Content-Type',
   'Authorization',
   'X-API-Key',
+  'X-Goog-Api-Key',
   'X-Request-ID',
   'Anthropic-Version',
   'Anthropic-Beta',
@@ -94,6 +95,7 @@ export const config = {
   matcher: [
     '/api/:path*',
     '/v1/:path*',
+    '/v1beta/:path*',
     '/health',
   ],
 };

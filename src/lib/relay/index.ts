@@ -1,5 +1,12 @@
 export { validateAuth, getRelayApiKeys, requireAuth, generateTempKey, validateTempKey, constantTimeEqual, constantTimeIncludes } from './auth';
-export { relayRequest, isRawForwardEligible, getDefaultUpstreamTimeoutMs } from './relay';
+export { relayRequest, isRawForwardEligible, getDefaultUpstreamTimeoutMs, type GeminiNativeRelayRequest } from './relay';
+export {
+  parseGeminiModelAction,
+  transformGeminiToOpenAI,
+  transformOpenAIToGemini,
+  transformOpenAIStreamToGeminiSSE,
+  estimateGeminiPromptTokens,
+} from './gemini-transform';
 export { selectKey, markCooldown, hashKey, getKeyPool, getKeyPoolStats, initAllKeyPools, updateMemoryKeyPool } from './key-pool';
 export { transformToAnthropic, buildHeaders } from './transform';
 export {

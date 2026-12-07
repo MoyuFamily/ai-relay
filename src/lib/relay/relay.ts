@@ -4,9 +4,10 @@
 
 import type { AnthropicMessagesRequest, ChatCompletionRequest, ResponsesAPIRequest } from '../types';
 import type { RelayResult, ProviderConfig, ApiKey } from '../providers/types';
-import { resolveProvider, getUpstreamUrl, getUpstreamResponsesUrl, resolveModelAlias, resolveFallbackModel, resolveUpstreamModel, getAllProviders } from '../providers';
+import { resolveProvider, getUpstreamUrl, getUpstreamResponsesUrl, getUpstreamGeminiUrl, isGeminiNativeProvider, resolveModelAlias, resolveFallbackModel, resolveUpstreamModel, getAllProviders } from '../providers';
 import { selectKey, markCooldown, getKeyPool } from './key-pool';
 import { buildHeaders, transformToAnthropic, transformAnthropicToOpenAI } from './transform';
+import { transformGeminiToOpenAI } from './gemini-transform';
 import { RelayError } from '../errors';
 import { KVUsageStorage } from '../usage/storage/kv-storage';
 import { createUsageStorage } from '../usage/factory';
@@ -45,8 +46,14 @@ async function cancelResponseBody(response: Response | null | undefined): Promis
   }
 }
 
-type RelayApiType = 'chat' | 'responses' | 'anthropicMessages';
-type RelayRequestBody = ChatCompletionRequest | ResponsesAPIRequest | AnthropicMessagesRequest;
+export interface GeminiNativeRelayRequest {
+  model: string;
+  stream?: boolean;
+  geminiBody: Record<string, unknown>;
+}
+
+type RelayApiType = 'chat' | 'responses' | 'anthropicMessages' | 'geminiNative';
+type RelayRequestBody = ChatCompletionRequest | ResponsesAPIRequest | AnthropicMessagesRequest | GeminiNativeRelayRequest;
 
 /**
  * Whether the original request text can be forwarded upstream byte-for-byte
@@ -73,10 +80,14 @@ type RelayRequestBody = ChatCompletionRequest | ResponsesAPIRequest | AnthropicM
 export function isRawForwardEligible(input: {
   apiType: RelayApiType;
   isAnthropicProvider: boolean;
+  isGeminiNativeProvider?: boolean;
   modelChanged: boolean;
   injectStreamOptions: boolean;
 }): boolean {
-  const { apiType, isAnthropicProvider, modelChanged, injectStreamOptions } = input;
+  const { apiType, isAnthropicProvider, isGeminiNativeProvider: isGeminiUpstream, modelChanged, injectStreamOptions } = input;
+  if (apiType === 'geminiNative') {
+    return Boolean(isGeminiUpstream);
+  }
   const bodyRewritten =
     modelChanged ||
     injectStreamOptions ||
@@ -188,6 +199,7 @@ async function fetchUpstreamWithUserAgentCandidates(input: {
   rawPayload?: string;
   passthroughHeaders?: Record<string, string>;
   clientSignal?: AbortSignal;
+  headerFormatOverride?: ProviderConfig['headerFormat'];
 }): Promise<{ response: Response; abortUpstream: () => void }> {
   const payload = input.rawPayload ?? JSON.stringify(input.body);
   let lastResult: { response: Response; abortUpstream: () => void } | null = null;
@@ -231,7 +243,14 @@ async function fetchUpstreamWithUserAgentCandidates(input: {
     try {
       response = await fetch(input.url, {
         method: 'POST',
-        headers: buildHeaders(input.provider.headerFormat, input.apiKey, input.isStream, input.clientUserAgent, customUserAgent, input.passthroughHeaders),
+        headers: buildHeaders(
+          input.headerFormatOverride ?? input.provider.headerFormat,
+          input.apiKey,
+          input.isStream,
+          input.clientUserAgent,
+          customUserAgent,
+          input.passthroughHeaders
+        ),
         body: payload,
         signal: controller?.signal,
       });
@@ -509,10 +528,10 @@ export async function relayRequest(
     // If an explicit model was specified in the fallback entry, override the request model
     const fbBody = explicitModel ? { ...body, model: explicitModel } : body;
 
-    // Skip Anthropic-format providers for Responses API (they don't support it)
-    if (apiType === 'responses' && fbProvider.headerFormat === 'anthropic') {
-      console.warn(`[fallback] ${fbProvider.displayName} does not support Responses API, skipping`);
-      errors.push({ provider: fbProvider.displayName, error: 'Responses API not supported (Anthropic format)' });
+    // Skip Anthropic-format providers for Responses API or Gemini Native (unsupported)
+    if ((apiType === 'responses' || apiType === 'geminiNative') && fbProvider.headerFormat === 'anthropic') {
+      console.warn(`[fallback] ${fbProvider.displayName} does not support ${apiType}, skipping`);
+      errors.push({ provider: fbProvider.displayName, error: `${apiType} not supported (Anthropic format)` });
       continue;
     }
 
@@ -561,6 +580,15 @@ async function tryProviderWithRetries(
   let lastError: Error | null = null;
 
   const isAnthropic = provider.headerFormat === 'anthropic';
+  const isGeminiUpstream = apiType === 'geminiNative' && isGeminiNativeProvider(provider);
+  const geminiTranslatedFromOpenAI = apiType === 'geminiNative' && !isGeminiUpstream;
+
+  if (apiType === 'geminiNative' && isAnthropic) {
+    return {
+      result: null,
+      lastError: new Error(`Gemini native protocol cannot target Anthropic-format provider (${provider.displayName})`),
+    };
+  }
 
   // Resolve target model, alias, and upstream mapping once per provider (not per retry).
   const targetModel = await resolveFallbackModel(body.model, provider.name);
@@ -571,13 +599,15 @@ async function tryProviderWithRetries(
     typeof (body as ChatCompletionRequest).stream_options === 'object' &&
     (body as ChatCompletionRequest).stream_options !== null &&
     ((body as ChatCompletionRequest).stream_options as Record<string, unknown>).include_usage === true;
-  const injectStreamOptions = !!body.stream && !isAnthropic && !isCloudflareSync() && !alreadyIncludesUsage;
+  const injectStreamOptions =
+    apiType !== 'geminiNative' && !!body.stream && !isAnthropic && !isCloudflareSync() && !alreadyIncludesUsage;
 
   const rawPayload =
     rawBody &&
     isRawForwardEligible({
       apiType,
       isAnthropicProvider: isAnthropic,
+      isGeminiNativeProvider: isGeminiUpstream,
       modelChanged: resolvedModel !== body.model,
       injectStreamOptions,
     })
@@ -587,22 +617,30 @@ async function tryProviderWithRetries(
   // Build transformed request body only when rawPayload cannot be forwarded directly.
   let requestBody: Record<string, unknown> = body as unknown as Record<string, unknown>;
   if (!rawPayload) {
-    if (apiType === 'responses') {
+    if (apiType === 'geminiNative') {
+      const geminiReq = body as GeminiNativeRelayRequest;
+      if (isGeminiUpstream) {
+        requestBody = geminiReq.geminiBody;
+      } else {
+        requestBody = transformGeminiToOpenAI(geminiReq.geminiBody, resolvedModel, !!geminiReq.stream);
+      }
+    } else if (apiType === 'responses') {
       requestBody = { ...body, model: resolvedModel };
     } else if (apiType === 'anthropicMessages') {
       if (isAnthropic) {
         requestBody = { ...body, model: resolvedModel };
       } else {
-        requestBody = transformAnthropicToOpenAI({ ...body, model: resolvedModel });
+        requestBody = transformAnthropicToOpenAI({ ...(body as AnthropicMessagesRequest), model: resolvedModel });
         if (body.stream) {
           const existingOpts = typeof requestBody.stream_options === 'object' && requestBody.stream_options !== null ? requestBody.stream_options : {};
           requestBody.stream_options = { include_usage: true, ...existingOpts };
         }
       }
     } else {
-      const bodyWithResolvedModel: Record<string, unknown> = { ...body, model: resolvedModel };
+      const chatBody = body as ChatCompletionRequest;
+      const bodyWithResolvedModel: Record<string, unknown> = { ...chatBody, model: resolvedModel };
       if (injectStreamOptions) {
-        const existingOpts = typeof body.stream_options === 'object' && body.stream_options !== null ? body.stream_options : {};
+        const existingOpts = typeof chatBody.stream_options === 'object' && chatBody.stream_options !== null ? chatBody.stream_options : {};
         bodyWithResolvedModel.stream_options = { include_usage: true, ...existingOpts };
       }
       requestBody = isAnthropic ? transformToAnthropic(bodyWithResolvedModel as ChatCompletionRequest) : bodyWithResolvedModel;
@@ -611,7 +649,14 @@ async function tryProviderWithRetries(
 
   let url: string;
   try {
-    url = apiType === 'responses' ? getUpstreamResponsesUrl(provider) : getUpstreamUrl(provider);
+    url =
+      apiType === 'geminiNative'
+        ? isGeminiUpstream
+          ? getUpstreamGeminiUrl(provider, resolvedModel, !!body.stream)
+          : getUpstreamUrl(provider)
+        : apiType === 'responses'
+          ? getUpstreamResponsesUrl(provider)
+          : getUpstreamUrl(provider);
   } catch (error) {
     return { result: null, lastError: error instanceof Error ? error : new Error(String(error)) };
   }
@@ -657,6 +702,7 @@ async function tryProviderWithRetries(
         rawPayload,
         passthroughHeaders,
         clientSignal,
+        headerFormatOverride: isGeminiUpstream ? 'gemini' : undefined,
       });
 
       const latencyMs = Date.now() - startTime;
@@ -720,7 +766,16 @@ async function tryProviderWithRetries(
       // NOTE: Usage tracking is done in the route handler, not here.
       // This avoids double-counting for non-streaming responses.
 
-      return { result: { response: upstreamResponse, provider, apiKey: currentKey, abortUpstream }, lastError };
+      return {
+        result: {
+          response: upstreamResponse,
+          provider,
+          apiKey: currentKey,
+          ...(geminiTranslatedFromOpenAI ? { geminiTranslatedFromOpenAI: true } : {}),
+          abortUpstream,
+        },
+        lastError,
+      };
     } catch (error) {
       if (error instanceof ClientDisconnectedError) {
         throw new RelayError('Client disconnected.', 'client_closed_request', 499);

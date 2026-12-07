@@ -17,6 +17,7 @@
 export const RELAY_MANAGED_HEADERS: ReadonlySet<string> = new Set([
   'authorization',
   'x-api-key',
+  'x-goog-api-key',
   'api-key',
   'content-type',
   'accept',

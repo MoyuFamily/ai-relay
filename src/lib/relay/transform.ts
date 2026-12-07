@@ -51,10 +51,11 @@ export function transformToAnthropic(body: ChatCompletionRequest): Record<string
  * that upstreams expect, and intentionally do NOT reveal that the request
  * passed through a relay. Override any of them with RELAY_DEFAULT_USER_AGENT.
  */
-const DEFAULT_USER_AGENTS: Record<'openai' | 'anthropic' | 'azure', string> = {
+const DEFAULT_USER_AGENTS: Record<'openai' | 'anthropic' | 'azure' | 'gemini', string> = {
   openai: 'openai-python/2.40.0',
   azure: 'openai-python/2.40.0',
   anthropic: 'anthropic-sdk-python/0.105.2',
+  gemini: 'google-genai-sdk/1.20.0',
 };
 
 /**
@@ -89,7 +90,7 @@ const BLOCKED_USER_AGENT_PATTERNS = [
  */
 export function resolveUpstreamUserAgent(
   clientUserAgent: string | undefined,
-  headerFormat: 'openai' | 'anthropic' | 'azure'
+  headerFormat: 'openai' | 'anthropic' | 'azure' | 'gemini'
 ): string {
   const ua = clientUserAgent?.trim();
   if (ua && !isBlockedUserAgent(ua)) return ua;
@@ -103,7 +104,7 @@ function isBlockedUserAgent(ua: string): boolean {
 
 import { getCachedRuntimeSettingsSync } from '../admin/runtime-settings';
 
-function defaultUserAgent(headerFormat: 'openai' | 'anthropic' | 'azure'): string {
+function defaultUserAgent(headerFormat: 'openai' | 'anthropic' | 'azure' | 'gemini'): string {
   return (
     getCachedRuntimeSettingsSync().defaultUserAgent?.trim() ||
     process.env.RELAY_DEFAULT_USER_AGENT?.trim() ||
@@ -112,7 +113,7 @@ function defaultUserAgent(headerFormat: 'openai' | 'anthropic' | 'azure'): strin
 }
 
 export function buildHeaders(
-  headerFormat: 'openai' | 'anthropic' | 'azure',
+  headerFormat: 'openai' | 'anthropic' | 'azure' | 'gemini',
   apiKey: string,
   isStream: boolean,
   userAgent?: string,
@@ -134,6 +135,9 @@ export function buildHeaders(
   } else if (headerFormat === 'azure') {
     headers['api-key'] = apiKey;
     lowerToOriginal['api-key'] = 'api-key';
+  } else if (headerFormat === 'gemini') {
+    headers['x-goog-api-key'] = apiKey;
+    lowerToOriginal['x-goog-api-key'] = 'x-goog-api-key';
   } else {
     headers['Authorization'] = `Bearer ${apiKey}`;
     lowerToOriginal['authorization'] = 'Authorization';
