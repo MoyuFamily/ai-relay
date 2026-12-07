@@ -3,7 +3,7 @@
 // ============================================================
 
 export interface AgentAdapter {
-  id: 'codex' | 'claude' | 'openai-env';
+  id: 'codex' | 'claude' | 'agy' | 'openai-env';
   label: string;
   detect(): Promise<{ installed: boolean; configPath?: string }>;
   install(options: InstallOptions): Promise<InstallResult>;
@@ -14,12 +14,14 @@ export interface AgentAdapter {
 export interface InstallOptions {
   localRelayUrl: string;
   relayKey: string;
+  models?: string[];
   dryRun?: boolean;
 }
 
 export interface InstallResult {
   success: boolean;
   configPath?: string;
+  backupPath?: string;
   message: string;
 }
 

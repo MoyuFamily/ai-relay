@@ -17,8 +17,12 @@ export interface LocalProfile {
   lastSyncAt?: string;
 }
 
+export function getHomeDir(): string {
+  return process.env.AIRELAY_HOME || os.homedir();
+}
+
 export function getProfileDir(): string {
-  return path.join(os.homedir(), '.ai-relay');
+  return path.join(getHomeDir(), '.ai-relay');
 }
 
 export function getProfilePath(): string {

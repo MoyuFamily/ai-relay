@@ -29,28 +29,36 @@ export async function interactiveConfigSetup(): Promise<boolean> {
     const choice = await prompt(
       rl,
       'How would you like to configure AI Relay?\n' +
-      '  1. Create local config file (~/.ai-relay/relay-config.json) [Recommended]\n' +
-      '  2. Login to cloud / self-hosted Admin (sync keys & routing)\n' +
-      '  3. Show environment variables snippet (quick one-off start)\n' +
-      '  4. Skip (configure manually later)\n' +
-      'Choose [1-4]: '
+      '  1. Add a custom third-party relay (paste URL + Key / Cherry Studio link / NewAPI JSON) [Recommended]\n' +
+      '  2. Create official provider config (~/.ai-relay/relay-config.json)\n' +
+      '  3. Login to cloud / self-hosted Admin (sync keys & routing)\n' +
+      '  4. Show environment variables snippet (quick one-off start)\n' +
+      '  5. Skip (configure manually later)\n' +
+      'Choose [1-5]: '
     );
 
     switch (choice.trim()) {
-      case '1':
-        return await setupLocalConfig(rl);
+      case '1': {
+        rl.close();
+        const { addRelayCommand } = await import('./relay-tools.js');
+        await addRelayCommand();
+        return true;
+      }
       case '2':
+        return await setupLocalConfig(rl);
+      case '3':
         await setupCloudLogin(rl);
         return false;
-      case '3':
+      case '4':
         await setupEnvVars(rl);
         return false;
-      case '4':
+      case '5':
         console.log('\nSkipping setup. You can configure later with:');
+        console.log('  - airelay add');
         console.log('  - airelay init');
         console.log('  - airelay login <cloud-url>');
-        console.log('  - airelay local:start --config ./relay-config.json');
-        console.log('  - OPENAI_KEYS=sk-xxx airelay local:start\n');
+        console.log('  - airelay start -d --config ./relay-config.json');
+        console.log('  - OPENAI_KEYS=sk-xxx airelay start\n');
         return false;
       default:
         console.log('\n❌ Invalid choice. Exiting.\n');
@@ -175,9 +183,9 @@ async function setupLocalConfig(rl: readline.Interface): Promise<boolean> {
     await fs.writeFile(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
     console.log(`\n✅ Config created: ${configPath}`);
     console.log('\n👉 Next steps:');
-    console.log('   1. Start the local gateway:  airelay local:start');
-    console.log('   2. Connect Claude Code:      airelay agent:install claude-code');
-    console.log('   3. Connect Codex:            airelay agent:install codex\n');
+    console.log('   1. Start background daemon:  airelay start -d');
+    console.log('   2. Zero-pollution launch:    airelay run cc | codex | agy');
+    console.log('   3. Or install permanently:   airelay agent:install cc | codex | agy\n');
     return Object.keys(config.providers!).length > 0;
   } catch (err) {
     console.error(`\n❌ Failed to create config: ${(err as Error).message}\n`);

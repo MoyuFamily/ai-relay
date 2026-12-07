@@ -9,13 +9,28 @@ import pkg from '../package.json';
 declare const __AIRELAY_VERSION__: string | undefined;
 const CLI_VERSION = typeof __AIRELAY_VERSION__ !== 'undefined' ? __AIRELAY_VERSION__ : pkg.version;
 
-const SUPPORTED_AGENTS = ['codex', 'claude-code'] as const;
+const SUPPORTED_AGENTS = ['codex', 'cc', 'claude-code', 'agy'] as const;
+type NormalizedAgent = 'codex' | 'claude-code' | 'agy';
 
-function normalizeAgentName(agent: string): (typeof SUPPORTED_AGENTS)[number] | null {
+function normalizeAgentName(agent: string): NormalizedAgent | null {
   const normalized = agent.trim().toLowerCase();
   if (normalized === 'codex') return 'codex';
-  if (normalized === 'claude-code' || normalized === 'claude') return 'claude-code';
+  if (normalized === 'cc' || normalized === 'claude-code' || normalized === 'claude') return 'claude-code';
+  if (normalized === 'agy' || normalized === 'antigravity') return 'agy';
   return null;
+}
+
+async function createAgentAdapter(agent: NormalizedAgent) {
+  if (agent === 'codex') {
+    const { CodexAdapter } = await import('./agent/codex-adapter.js');
+    return new CodexAdapter();
+  }
+  if (agent === 'claude-code') {
+    const { ClaudeAdapter } = await import('./agent/claude-adapter.js');
+    return new ClaudeAdapter();
+  }
+  const { AgyAdapter } = await import('./agent/agy-adapter.js');
+  return new AgyAdapter();
 }
 
 const program = new Command();
@@ -23,18 +38,22 @@ const program = new Command();
 program
   .name('airelay')
   .version(CLI_VERSION)
-  .description('AI Relay Local Runtime CLI')
+  .description('AI Relay Local Runtime CLI — unified gateway for Codex, Claude Code (cc), and Antigravity (agy)')
   .addHelpText(
     'after',
     `
 Quick Start:
-  1. Run setup wizard:          airelay init
-  2. Start local gateway:       airelay local:start
-  3. Connect Claude Code/Codex: airelay agent:install claude-code
-                                airelay agent:install codex
+  1. Setup providers / relays:   airelay init   (or: airelay add)
+  2. Start background daemon:    airelay start -d
+  3. Zero-pollution launch:      airelay run cc | codex | agy
+  4. Or install permanently:     airelay agent:install cc | codex | agy
+
+Multi-Relay Diagnostics:
+  airelay test [model]           Benchmark connectivity & TTFT across relays
+  airelay logs -f                Stream real-time routing & failover logs
 
 Sync with Cloud / Self-Hosted Admin (optional):
-  airelay login https://your-relay.example.com && airelay local:start
+  airelay login https://your-relay.example.com && airelay start -d
 
 Docs & Free 1-Click Web Console:
   https://github.com/MoyuFamily/ai-relay
@@ -50,15 +69,37 @@ program
   });
 
 program
+  .command('add')
+  .description('Add a custom third-party relay / upstream provider (supports free-text paste, Cherry Studio links, NewAPI JSON)')
+  .option('--name <name>', 'Provider display name / ID')
+  .option('--url <url>', 'Upstream Base URL (e.g. https://relay.example.com/v1)')
+  .option('--key <keys>', 'Upstream API key(s), comma-separated')
+  .option('--format <format>', 'Protocol format: openai | anthropic | gemini')
+  .option('--paste <text>', 'Paste free text, Cherry Studio link, or NewAPI JSON to auto-parse')
+  .action(async (options) => {
+    const { addRelayCommand } = await import('./lib/relay-tools.js');
+    await addRelayCommand(options);
+  });
+
+program
+  .command('test [model]')
+  .description('Benchmark connectivity and TTFT latency across all configured relays')
+  .option('-c, --config <source>', 'Config source (URL or file path)')
+  .action(async (model: string | undefined, options: { config?: string }) => {
+    const { testRelaysCommand } = await import('./lib/relay-tools.js');
+    await testRelaysCommand(model, options);
+  });
+
+program
   .command('login [cloud-url]')
   .description('Bind this device to a cloud or self-hosted admin instance (optional)')
   .action(async (cloudUrl?: string) => {
     if (!cloudUrl) {
       console.log('Cloud login is optional. You can also:');
       console.log('  - Run wizard:       airelay init');
-      console.log('  - Use local config: airelay local:start --config ./relay-config.json');
-      console.log('  - Set environment:  export RELAY_CONFIG_PATH=./relay-config.json');
-      console.log('  - Use inline keys:  OPENAI_KEYS=sk-xxx airelay local:start');
+      console.log('  - Add custom relay: airelay add');
+      console.log('  - Use local config: airelay start -d --config ./relay-config.json');
+      console.log('  - Use inline keys:  OPENAI_KEYS=sk-xxx airelay start');
       console.log('\nFor cloud login, provide the URL:');
       console.log('  airelay login <cloud-url>');
       return;
@@ -66,6 +107,100 @@ program
 
     const { login } = await import('./local/login.js');
     await login(cloudUrl, { device_name: os.hostname(), platform: os.platform() });
+  });
+
+// Primary lifecycle commands (short aliases + backwards-compatible local:* commands)
+program
+  .command('start')
+  .description('Start local AI Relay gateway (use -d for background daemon)')
+  .option('-d, --daemon', 'Run in background daemon mode')
+  .option('-c, --config <source>', 'Config source (URL or file path)')
+  .option('-p, --port <port>', 'Listen port (default: 3147)')
+  .option('--host <host>', 'Listen host (default: 127.0.0.1)')
+  .action(async (options: { daemon?: boolean; config?: string; port?: string; host?: string }) => {
+    if (options.daemon) {
+      const { startDaemon } = await import('./local/daemon.js');
+      await startDaemon(options);
+      return;
+    }
+    const { startCommand } = await import('./local/commands.js');
+    await startCommand(options);
+  });
+
+program
+  .command('stop')
+  .description('Stop background AI Relay daemon')
+  .action(async () => {
+    const { stopDaemon } = await import('./local/daemon.js');
+    await stopDaemon();
+  });
+
+program
+  .command('restart')
+  .description('Restart background AI Relay daemon')
+  .option('-c, --config <source>', 'Config source (URL or file path)')
+  .option('-p, --port <port>', 'Listen port (default: 3147)')
+  .option('--host <host>', 'Listen host (default: 127.0.0.1)')
+  .action(async (options: { config?: string; port?: string; host?: string }) => {
+    const { restartDaemon } = await import('./local/daemon.js');
+    await restartDaemon(options);
+  });
+
+program
+  .command('logs')
+  .description('View background AI Relay daemon logs')
+  .option('-f, --follow', 'Stream live log output')
+  .option('-n, --lines <count>', 'Number of tail lines to print (default: 50)')
+  .action(async (options: { follow?: boolean; lines?: string }) => {
+    const { showLogs } = await import('./local/daemon.js');
+    await showLogs({
+      follow: Boolean(options.follow),
+      lines: options.lines ? parseInt(options.lines, 10) : 50,
+    });
+  });
+
+program
+  .command('status')
+  .description('Show local relay status, daemon PID, and configuration')
+  .action(async () => {
+    const [{ statusCommand }, { readRunningPid }] = await Promise.all([
+      import('./local/commands.js'),
+      import('./local/daemon.js'),
+    ]);
+    const pid = readRunningPid();
+    if (pid) {
+      console.log(`🟢 Daemon running (PID ${pid})`);
+    }
+    await statusCommand();
+  });
+
+program
+  .command('service <action>')
+  .description('Install or uninstall OS auto-start service (install | uninstall)')
+  .action(async (action: string) => {
+    const { installOsService, uninstallOsService } = await import('./local/daemon.js');
+    if (action === 'install') {
+      await installOsService();
+      return;
+    }
+    if (action === 'uninstall') {
+      await uninstallOsService();
+      return;
+    }
+    console.error(`❌ Unknown service action "${action}". Use: install | uninstall`);
+    process.exit(1);
+  });
+
+program
+  .command('run <agent> [args...]')
+  .description('Zero-pollution launch of cc (claude), codex, or agy routed through AI Relay')
+  .option('--cloud <url>', 'Route directly to a cloud/VPS AI Relay URL instead of local daemon')
+  .option('--key <key>', 'Override relay access key for this launch')
+  .option('-c, --config <source>', 'Local config source if auto-starting daemon')
+  .allowUnknownOption()
+  .action(async (agent: string, args: string[], options: { cloud?: string; key?: string; config?: string }) => {
+    const { runAgentCommand } = await import('./local/run.js');
+    await runAgentCommand(agent, { ...options, extraArgs: args });
   });
 
 program
@@ -77,18 +212,24 @@ program
 
 program
   .command('local:start')
-  .description('Start local relay server')
+  .description('Start local relay server (alias of `start`)')
+  .option('-d, --daemon', 'Run in background daemon mode')
   .option('-c, --config <source>', 'Config source (URL or file path)')
   .option('-p, --port <port>', 'Listen port (default: 3147)')
   .option('--host <host>', 'Listen host (default: 127.0.0.1)')
-  .action(async (options: { config?: string; port?: string; host?: string }) => {
+  .action(async (options: { daemon?: boolean; config?: string; port?: string; host?: string }) => {
+    if (options.daemon) {
+      const { startDaemon } = await import('./local/daemon.js');
+      await startDaemon(options);
+      return;
+    }
     const { startCommand } = await import('./local/commands.js');
     await startCommand(options);
   });
 
 program
   .command('local:status')
-  .description('Show local relay status and configuration')
+  .description('Show local relay status and configuration (alias of `status`)')
   .action(async () => {
     const { statusCommand } = await import('./local/commands.js');
     await statusCommand();
@@ -96,9 +237,12 @@ program
 
 program
   .command('agent:install <agent>')
-  .description('Configure a local AI agent (supported: codex, claude-code)')
+  .description('Configure a local AI agent permanently with backup (supported: codex, cc/claude-code, agy)')
+  .option('--cloud <url>', 'Point agent directly to a cloud/VPS AI Relay URL instead of local daemon')
+  .option('--key <key>', 'Override relay access key')
+  .option('--models <list>', 'Comma-separated model IDs to register (for agy)')
   .option('--dry-run', 'Show what would be changed')
-  .action(async (agent: string, options: { dryRun?: boolean }) => {
+  .action(async (agent: string, options: { cloud?: string; key?: string; models?: string; dryRun?: boolean }) => {
     const resolved = normalizeAgentName(agent);
     if (!resolved) {
       console.error(`❌ Unsupported agent: "${agent}". Supported agents: ${SUPPORTED_AGENTS.join(', ')}`);
@@ -107,22 +251,23 @@ program
 
     const { loadOrCreateProfile } = await import('./local/profile.js');
     const profile = await loadOrCreateProfile();
-    const localRelayUrl = `http://${profile.listenHost}:${profile.listenPort}`;
-    const relayKey = process.env.RELAY_API_KEY || profile.deviceToken || 'local-relay';
+    const localRelayUrl = options.cloud
+      ? options.cloud.replace(/\/+$/, '')
+      : `http://${profile.listenHost}:${profile.listenPort}`;
+    const relayKey =
+      options.key?.trim() ||
+      process.env.RELAY_API_KEY?.split(',')[0]?.trim() ||
+      profile.deviceToken ||
+      'local-relay';
+    const models = options.models
+      ? options.models.split(',').map((m) => m.trim()).filter(Boolean)
+      : undefined;
 
-    if (resolved === 'claude-code') {
-      console.log('\n🔧 Add these lines to your shell profile (~/.zshrc or ~/.bashrc) to connect Claude Code:\n');
-      console.log(`export ANTHROPIC_BASE_URL="${localRelayUrl}"`);
-      console.log(`export ANTHROPIC_API_KEY="${relayKey}"\n`);
-      return;
-    }
-
-    const { CodexAdapter } = await import('./agent/codex-adapter.js');
-    const adapter = new CodexAdapter();
-
+    const adapter = await createAgentAdapter(resolved);
     const result = await adapter.install({
       localRelayUrl,
       relayKey,
+      models,
       dryRun: options.dryRun || false,
     });
 
@@ -136,7 +281,7 @@ program
 
 program
   .command('agent:doctor <agent>')
-  .description('Check agent configuration (supported: codex, claude-code)')
+  .description('Check agent configuration and connectivity (supported: codex, cc/claude-code, agy)')
   .action(async (agent: string) => {
     const resolved = normalizeAgentName(agent);
     if (!resolved) {
@@ -144,27 +289,10 @@ program
       process.exit(1);
     }
 
-    if (resolved === 'claude-code') {
-      const { loadProfile } = await import('./local/profile.js');
-      const profile = await loadProfile();
-      const expected = `http://${profile?.listenHost || '127.0.0.1'}:${profile?.listenPort || 3147}`;
-      const actual = process.env.ANTHROPIC_BASE_URL || '';
-      const hasKey = Boolean(process.env.ANTHROPIC_API_KEY);
-      console.log('\n🔍 Checking Claude Code environment:\n');
-      console.log(`${actual === expected ? '✅' : '⚠️'} ANTHROPIC_BASE_URL`);
-      console.log(`   Current: ${actual || '(unset)'} | Expected: ${expected}\n`);
-      console.log(`${hasKey ? '✅' : '⚠️'} ANTHROPIC_API_KEY`);
-      console.log(`   ${hasKey ? 'Configured' : 'Unset (run "airelay agent:install claude-code" for snippet)'}\n`);
-      if (actual !== expected || !hasKey) process.exit(1);
-      return;
-    }
-
-    const { CodexAdapter } = await import('./agent/codex-adapter.js');
-    const adapter = new CodexAdapter();
+    const adapter = await createAgentAdapter(resolved);
     const result = await adapter.doctor();
 
     console.log(`\n🔍 Checking ${adapter.label} configuration:\n`);
-
     for (const check of result.checks) {
       const icon = check.status === 'pass' ? '✅' : check.status === 'warn' ? '⚠️' : '❌';
       console.log(`${icon} ${check.name}`);
@@ -174,14 +302,14 @@ program
     if (result.ok) {
       console.log('✅ All checks passed!\n');
     } else {
-      console.log('⚠️  Some checks failed\n');
+      console.log('⚠️  Some checks need attention\n');
       process.exit(1);
     }
   });
 
 program
   .command('agent:uninstall <agent>')
-  .description('Uninstall agent adapter (supported: codex)')
+  .description('Cleanly remove AI Relay configuration from agent (supported: codex, cc/claude-code, agy)')
   .option('--dry-run', 'Show what would be changed')
   .action(async (agent: string, options: { dryRun?: boolean }) => {
     const resolved = normalizeAgentName(agent);
@@ -189,13 +317,8 @@ program
       console.error(`❌ Unsupported agent: "${agent}". Supported agents: ${SUPPORTED_AGENTS.join(', ')}`);
       process.exit(1);
     }
-    if (resolved === 'claude-code') {
-      console.log('Remove ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY from your shell profile (~/.zshrc / ~/.bashrc).');
-      return;
-    }
 
-    const { CodexAdapter } = await import('./agent/codex-adapter.js');
-    const adapter = new CodexAdapter();
+    const adapter = await createAgentAdapter(resolved);
     const result = await adapter.uninstall({ dryRun: options.dryRun });
 
     if (result.success) {

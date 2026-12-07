@@ -3,10 +3,9 @@
 // ============================================================
 
 import type { AgentAdapter, InstallOptions, InstallResult, DoctorResult, UninstallOptions, UninstallResult } from './adapter';
-import { getProfileDir, loadProfile } from '../local/profile';
+import { getHomeDir, getProfileDir, loadProfile } from '../local/profile';
 import * as fs from 'fs';
 import * as path from 'path';
-import * as os from 'os';
 
 function getBackupDir(): string {
   const dir = path.join(getProfileDir(), 'backups');
@@ -21,7 +20,7 @@ export class CodexAdapter implements AgentAdapter {
   label = 'Codex';
 
   async detect(): Promise<{ installed: boolean; configPath?: string }> {
-    const configPath = path.join(os.homedir(), '.codex', 'config.toml');
+    const configPath = path.join(getHomeDir(), '.codex', 'config.toml');
     return {
       installed: fs.existsSync(configPath),
       configPath: fs.existsSync(configPath) ? configPath : undefined,
@@ -29,17 +28,12 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async install(options: InstallOptions): Promise<InstallResult> {
-    const configPath = path.join(os.homedir(), '.codex', 'config.toml');
-
-    if (!fs.existsSync(configPath)) {
-      return {
-        success: false,
-        message: 'Codex config not found at ~/.codex/config.toml. Install and run Codex once first.',
-      };
-    }
+    const configPath = path.join(getHomeDir(), '.codex', 'config.toml');
+    const cleanBase = options.localRelayUrl.replace(/\/+$/, '').replace(/\/v1$/i, '');
+    const exists = fs.existsSync(configPath);
+    const content = exists ? fs.readFileSync(configPath, 'utf-8') : '';
 
     // Check if already installed BEFORE creating any backup
-    const content = fs.readFileSync(configPath, 'utf-8');
     if (content.includes('[model_providers.ai-relay-local]')) {
       return {
         success: false,
@@ -48,7 +42,7 @@ export class CodexAdapter implements AgentAdapter {
     }
 
     // Escape URL for TOML string (prevent injection)
-    const escapedUrl = options.localRelayUrl
+    const escapedUrl = cleanBase
       .replace(/\\/g, '\\\\')
       .replace(/"/g, '\\"')
       .replace(/\n/g, '\\n')
@@ -70,11 +64,16 @@ requires_openai_auth = true
       };
     }
 
-    // Backup to ~/.ai-relay/backups/
-    const backupPath = path.join(getBackupDir(), `codex-config.toml.backup.${Date.now()}`);
-    fs.copyFileSync(configPath, backupPath);
-
-    fs.appendFileSync(configPath, snippet);
+    let backupPath: string | undefined;
+    if (exists) {
+      // Backup to ~/.ai-relay/backups/
+      backupPath = path.join(getBackupDir(), `codex-config.toml.backup.${Date.now()}`);
+      fs.copyFileSync(configPath, backupPath);
+      fs.appendFileSync(configPath, snippet);
+    } else {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(configPath, snippet.trimStart(), { mode: 0o600 });
+    }
 
     return {
       success: true,
@@ -82,8 +81,8 @@ requires_openai_auth = true
       backupPath,
       message:
         `✅ Added ai-relay-local provider to ${configPath}\n` +
-        `   Backup: ${backupPath}\n` +
-        `   Use with: codex -c model_provider=ai-relay-local`,
+        (backupPath ? `   Backup: ${backupPath}\n` : '') +
+        `   Use with: codex -c model_provider=ai-relay-local  (or: airelay run codex)`,
     };
   }
 
@@ -131,7 +130,7 @@ requires_openai_auth = true
   }
 
   async uninstall(options?: UninstallOptions): Promise<UninstallResult> {
-    const configPath = path.join(os.homedir(), '.codex', 'config.toml');
+    const configPath = path.join(getHomeDir(), '.codex', 'config.toml');
 
     if (!fs.existsSync(configPath)) {
       throw new Error('Codex config not found');

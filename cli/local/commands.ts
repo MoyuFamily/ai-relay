@@ -80,6 +80,7 @@ export async function startCommand(options: StartCommandOptions = {}) {
   console.log(`   Health:   http://${profile.listenHost}:${server.port}/health`);
   console.log(`   OpenAI:   http://${profile.listenHost}:${server.port}/v1`);
   console.log(`   Claude:   http://${profile.listenHost}:${server.port}`);
+  console.log(`   Gemini:   http://${profile.listenHost}:${server.port}/v1beta`);
 
   if (configSource.describe().startsWith('Cloud API')) {
     console.log('\n🔄 Syncing config from cloud every 30s, heartbeat every 60s');
