@@ -120,3 +120,81 @@ export async function login(cloudUrl: string, options: LoginOptions) {
   console.error('\n❌ Timeout waiting for verification');
   process.exit(1);
 }
+
+/**
+ * One-line cloud-to-local connect flow:
+ *   `npx @moyutech/airelay connect <cloudUrl> --code AR-XXXX-XXXX`
+ *
+ * Exchanges the one-time connect code for device credentials (or falls back
+ * to browser device login if no code is provided), starts the local background
+ * daemon, detects locally installed coding CLIs (cc / codex / agy), and prints
+ * ready-to-run launch commands.
+ */
+export async function connect(
+  cloudUrl: string,
+  options: LoginOptions & { code?: string; noStart?: boolean }
+): Promise<void> {
+  const normalizedUrl = cloudUrl.replace(/\/+$/, '');
+
+  if (options.code) {
+    const cleanCode = options.code.trim().toUpperCase();
+    console.log(`🔗 Connecting to ${normalizedUrl} with one-time code ${cleanCode}...`);
+    const res = await fetch(`${normalizedUrl}/api/local/devices/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: cleanCode,
+        device_name: options.device_name,
+        platform: options.platform,
+      }),
+    });
+
+    const body = (await res.json().catch(() => ({}))) as {
+      device_id?: string;
+      device_token?: string;
+      error?: { message?: string };
+    };
+
+    if (!res.ok || !body.device_id || !body.device_token) {
+      console.error(`❌ Connect failed (HTTP ${res.status}): ${body.error?.message || 'Invalid or expired code'}`);
+      process.exit(1);
+    }
+
+    const existing = await loadProfile();
+    await saveProfile({
+      cloudUrl: normalizedUrl,
+      deviceId: body.device_id,
+      deviceToken: body.device_token,
+      deviceName: options.device_name,
+      listenHost: existing?.listenHost || '127.0.0.1',
+      listenPort: existing?.listenPort || 3147,
+      configVersion: existing?.configVersion || 0,
+    });
+    console.log(`✅ Device linked! (ID: ${body.device_id})`);
+  } else {
+    await login(normalizedUrl, options);
+  }
+
+  if (!options.noStart) {
+    const { startDaemon } = await import('./daemon.js');
+    await startDaemon({});
+  }
+
+  // Detect installed local coding agents (cc / codex / agy)
+  const [{ ClaudeAdapter }, { CodexAdapter }, { AgyAdapter }] = await Promise.all([
+    import('../agent/claude-adapter.js'),
+    import('../agent/codex-adapter.js'),
+    import('../agent/agy-adapter.js'),
+  ]);
+  const [cc, codex, agy] = await Promise.all([
+    new ClaudeAdapter().detect().catch(() => ({ installed: false })),
+    new CodexAdapter().detect().catch(() => ({ installed: false })),
+    new AgyAdapter().detect().catch(() => ({ installed: false })),
+  ]);
+
+  console.log('\n🎉 Ready! Launch your local coding agents through AI Relay:');
+  console.log(`   Claude Code (cc):   airelay run cc${cc.installed ? '   (detected ✓)' : ''}`);
+  console.log(`   Codex CLI:          airelay run codex${codex.installed ? '   (detected ✓)' : ''}`);
+  console.log(`   Antigravity (agy):  airelay run agy${agy.installed ? '   (detected ✓)' : ''}`);
+  console.log('\n   Or persist permanently: airelay agent:install <cc|codex|agy>\n');
+}

@@ -44,6 +44,50 @@ export default function LocalRelayConsole({ isDemoRoute = false }: { isDemoRoute
   const [authenticated, setAuthenticated] = useState(false);
   const [demoMode, setDemoMode] = useState(isDemoRoute);
   const [origin, setOrigin] = useState('https://your-relay.example.com');
+  const [connectCmd, setConnectCmd] = useState<string | null>(null);
+  const [connectExpiresIn, setConnectExpiresIn] = useState<number>(600);
+  const [generatingCode, setGeneratingCode] = useState(false);
+  const [codeError, setCodeError] = useState<string | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  const handleGenerateConnectCode = async () => {
+    if (demoMode) {
+      setConnectCmd(`npx @moyutech/airelay connect ${origin} --code AR-DEMO-2026`);
+      setConnectExpiresIn(600);
+      setCodeError(null);
+      return;
+    }
+    setGeneratingCode(true);
+    setCodeError(null);
+    setCopiedCmd(false);
+    try {
+      const res = await fetch('/api/local/devices/connect-code', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminKey}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error?.message || `HTTP ${res.status}`);
+      }
+      setConnectCmd(data.command);
+      setConnectExpiresIn(data.expires_in || 600);
+    } catch (err) {
+      setCodeError(err instanceof Error ? err.message : 'Failed to generate connect code');
+    } finally {
+      setGeneratingCode(false);
+    }
+  };
+
+  const handleCopyConnectCmd = async () => {
+    if (!connectCmd) return;
+    try {
+      await navigator.clipboard.writeText(connectCmd);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 2000);
+    } catch {
+      // Clipboard blocked
+    }
+  };
 
   useEffect(() => {
     setOrigin(window.location.origin);
@@ -293,6 +337,102 @@ export default function LocalRelayConsole({ isDemoRoute = false }: { isDemoRoute
         </section>
       )}
 
+      {authenticated && (
+        <section
+          style={{
+            ...panelStyle,
+            border: '1px solid rgba(59, 130, 246, 0.35)',
+            background: 'linear-gradient(135deg, rgba(37, 99, 235, 0.14), rgba(15, 23, 42, 0.65))',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '0.75rem' }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: '1.15rem', color: '#fff' }}>
+                ⚡ One-Line Connect (Codex / Claude Code / Antigravity)
+              </h2>
+              <p style={{ margin: '0.25rem 0 0', fontSize: '0.84rem', color: '#cbd5e1' }}>
+                Generate a 10-minute one-time command to bind your laptop, sync all relays & keys, and start the local daemon automatically.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleGenerateConnectCode()}
+              disabled={generatingCode}
+              style={{
+                padding: '0.55rem 1rem',
+                borderRadius: '8px',
+                border: 'none',
+                background: 'linear-gradient(135deg, #2563eb, #4f46e5)',
+                color: '#fff',
+                fontWeight: 700,
+                fontSize: '0.86rem',
+                cursor: generatingCode ? 'not-allowed' : 'pointer',
+                opacity: generatingCode ? 0.6 : 1,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {generatingCode ? 'Generating...' : connectCmd ? '🔄 Regenerate Code' : '⚡ Generate Connect Command'}
+            </button>
+          </div>
+
+          {codeError && (
+            <div style={{ color: '#fca5a5', fontSize: '0.84rem', marginBottom: '0.5rem' }}>
+              Error: {codeError}
+            </div>
+          )}
+
+          {connectCmd && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.6rem',
+                padding: '0.75rem 0.9rem',
+                borderRadius: '10px',
+                background: 'rgba(0, 0, 0, 0.45)',
+                border: '1px solid rgba(96, 165, 250, 0.35)',
+                flexWrap: 'wrap',
+              }}
+            >
+              <code
+                style={{
+                  flex: 1,
+                  minWidth: '220px',
+                  color: '#93c5fd',
+                  fontSize: '0.86rem',
+                  wordBreak: 'break-all',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                }}
+              >
+                {connectCmd}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopyConnectCmd()}
+                style={{
+                  padding: '0.4rem 0.8rem',
+                  borderRadius: '7px',
+                  border: '1px solid rgba(96, 165, 250, 0.4)',
+                  background: copiedCmd ? 'rgba(16, 185, 129, 0.2)' : 'rgba(59, 130, 246, 0.16)',
+                  color: copiedCmd ? '#6ee7b7' : '#bfdbfe',
+                  fontSize: '0.8rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {copiedCmd ? '✅ Copied' : '📋 Copy'}
+              </button>
+              <div style={{ width: '100%', fontSize: '0.75rem', color: '#94a3b8' }}>
+                Single-use code valid for {Math.floor(connectExpiresIn / 60)} minutes. After running, launch agents with{' '}
+                <code style={codePillStyle}>airelay run cc</code>,{' '}
+                <code style={codePillStyle}>airelay run codex</code>, or{' '}
+                <code style={codePillStyle}>airelay run agy</code>.
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       <section style={panelStyle}>
         <h2 style={{ margin: '0 0 0.85rem', fontSize: '1.15rem', color: '#fff' }}>Quick Start</h2>
         <ol style={{ margin: 0, paddingLeft: '1.35rem', display: 'flex', flexDirection: 'column', gap: '0.7rem', lineHeight: 1.6 }}>
@@ -305,13 +445,22 @@ export default function LocalRelayConsole({ isDemoRoute = false }: { isDemoRoute
             <code style={codePillStyle}>airelay login {origin}</code>
           </li>
           <li>
-            Start local relay:{' '}
-            <code style={codePillStyle}>airelay local:start</code>
+            Start background daemon:{' '}
+            <code style={codePillStyle}>airelay start -d</code>{' '}
+            (or auto-start on boot:{' '}
+            <code style={codePillStyle}>airelay service install</code>)
           </li>
           <li>
-            Connect coding agents:{' '}
-            <code style={codePillStyle}>airelay agent:install codex</code>{' '}or{' '}
-            <code style={codePillStyle}>airelay agent:install claude-code</code>
+            Zero-pollution launch:{' '}
+            <code style={codePillStyle}>airelay run cc</code> ·{' '}
+            <code style={codePillStyle}>airelay run codex</code> ·{' '}
+            <code style={codePillStyle}>airelay run agy</code>
+          </li>
+          <li>
+            Or configure permanently:{' '}
+            <code style={codePillStyle}>airelay agent:install cc</code> ·{' '}
+            <code style={codePillStyle}>airelay agent:install codex</code> ·{' '}
+            <code style={codePillStyle}>airelay agent:install agy</code>
           </li>
         </ol>
       </section>

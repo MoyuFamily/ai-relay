@@ -7,7 +7,7 @@
 
 import { adminApiUrl } from './lib/api-url';
 import { useState, useEffect, useCallback, useRef } from 'react';
-import type { AdminData, ProviderFallbacks } from './types';
+import type { AdminData, ProviderBalanceInfo, ProviderFallbacks, ProviderKeyInfo } from './types';
 import { buildImportedProviderConfig, parseProviderImportLink } from './provider-import';
 import { useOptionalToast } from '../components/Toast';
 
@@ -24,7 +24,9 @@ export function useAdminHandlers(apiKey: string, t: any) {
 
   // Configuration management states
   const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
-  const [providerKeys, setProviderKeys] = useState<Array<{ hash: string; masked: string; source: string }> | null>(null);
+  const [providerKeys, setProviderKeys] = useState<ProviderKeyInfo[] | null>(null);
+  const [providerBalances, setProviderBalances] = useState<Record<string, ProviderBalanceInfo>>({});
+  const [balancesLoading, setBalancesLoading] = useState(false);
   const [providerFallbacks, setProviderFallbacks] = useState<ProviderFallbacks | null>(null);
   const [newKeyInput, setNewKeyInput] = useState('');
   const [operationLoading, setOperationLoading] = useState(false);
@@ -618,7 +620,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
       setEditingCustomProvider({
         ...providerConfig,
         id: providerConfig.name,
-        apiKey: payload.apiKey,
+        apiKey: payload.apiKeys && payload.apiKeys.length > 1 ? payload.apiKeys.join('\n') : payload.apiKey,
         keyCount: 0,
         isImportDraft: true,
       });
@@ -669,6 +671,109 @@ export function useAdminHandlers(apiKey: string, t: any) {
     }
   }, [apiKey, t, fetchData, showToast]);
 
+  const handleRefreshBalances = useCallback(async (providerId?: string, forceRefresh = true) => {
+    setBalancesLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (providerId) qs.set('provider', providerId);
+      if (forceRefresh) qs.set('refresh', '1');
+      const res = await fetch(adminApiUrl(`/api/admin/providers/balance?${qs.toString()}`), {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const json = await res.json();
+      const list: ProviderBalanceInfo[] = Array.isArray(json.balances) ? json.balances : [];
+      setProviderBalances((prev) => {
+        const next = { ...prev };
+        for (const item of list) {
+          next[item.provider] = item;
+        }
+        return next;
+      });
+    } catch {
+      // Non-fatal
+    } finally {
+      setBalancesLoading(false);
+    }
+  }, [apiKey]);
+
+  const handleUpdateProviderSettings = useCallback(async (
+    providerId: string,
+    patch: {
+      enabled?: boolean;
+      tier?: 1 | 2 | 3;
+      weight?: number;
+      priceMultiplier?: number;
+      modelMapping?: Record<string, string>;
+    }
+  ) => {
+    setOperationLoading(true);
+    try {
+      const res = await fetch(adminApiUrl('/api/admin/providers'), {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({ name: providerId, ...patch }),
+      });
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(resData.error?.message || 'Failed to update provider settings');
+      }
+      await fetchData(true);
+      showToast('Updated provider settings', 'success');
+    } catch (e: any) {
+      const errMsg = e?.message || 'Failed to update provider settings';
+      setConfigMessage({ text: errMsg, type: 'error' });
+      showToast(errMsg, 'error', 5000);
+    } finally {
+      setOperationLoading(false);
+    }
+  }, [apiKey, fetchData, showToast]);
+
+  const handleUpdateKeyMeta = useCallback(async (
+    providerId: string,
+    hash: string,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      weight?: number;
+      expiresAt?: string;
+      clearExpiresAt?: boolean;
+      status?: 'active' | 'exhausted' | 'invalid';
+      restore?: boolean;
+    }
+  ) => {
+    setOperationLoading(true);
+    try {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${providerId}/keys`), {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({ hash, ...patch }),
+      });
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(resData.error?.message || 'Failed to update key metadata');
+      }
+      if (selectedProvider === providerId) {
+        await fetchProviderConfig(providerId);
+      }
+      await fetchData(true);
+      showToast(patch.restore ? 'Key restored to rotation' : 'Key metadata saved', 'success');
+    } catch (e: any) {
+      const errMsg = e?.message || 'Failed to update key metadata';
+      setConfigMessage({ text: errMsg, type: 'error' });
+      showToast(errMsg, 'error', 5000);
+    } finally {
+      setOperationLoading(false);
+    }
+  }, [apiKey, selectedProvider, fetchProviderConfig, fetchData, showToast]);
+
   return {
     // Core state
     data, setData,
@@ -679,6 +784,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
     // Config state
     selectedProvider, setSelectedProvider,
     providerKeys, providerFallbacks,
+    providerBalances, balancesLoading,
     newKeyInput, setNewKeyInput,
     operationLoading,
     configMessage, setConfigMessage,
@@ -708,5 +814,8 @@ export function useAdminHandlers(apiKey: string, t: any) {
     handleSaveCustomProvider,
     handleImportProviderLink,
     handleDeleteCustomProvider,
+    handleRefreshBalances,
+    handleUpdateProviderSettings,
+    handleUpdateKeyMeta,
   };
 }
