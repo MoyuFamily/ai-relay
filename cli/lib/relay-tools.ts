@@ -392,3 +392,74 @@ export async function testRelaysCommand(model?: string, options: { config?: stri
   }
   console.log('');
 }
+
+/**
+ * Probe remaining credit balances across all configured relays (`airelay balance`).
+ */
+export async function balanceRelaysCommand(options: { config?: string } = {}): Promise<void> {
+  const profile = await loadOrCreateProfile();
+  const source = resolveConfigSource({ configArg: options.config, profile, env: process.env });
+  if (!source) {
+    console.error('❌ No config found. Run `airelay init` or `airelay add` first.');
+    process.exit(1);
+  }
+
+  const snapshot = await source.load();
+  const entries = Object.entries(snapshot.providers).filter(([id]) => (snapshot.providerKeys[id]?.length || 0) > 0);
+  if (entries.length === 0) {
+    console.error('❌ No providers with API keys configured.');
+    process.exit(1);
+  }
+
+  const { probeProviderBalanceWithKey } = await import('../../src/lib/billing/balance');
+  console.log(`\n💰 Probing balance across ${entries.length} provider(s)...\n`);
+
+  const results = await Promise.all(
+    entries.map(async ([id, cfg]) => ({
+      tier: cfg.tier ?? 2,
+      res: await probeProviderBalanceWithKey(cfg, snapshot.providerKeys[id][0]),
+    }))
+  );
+
+  console.log(
+    'Provider'.padEnd(24) +
+      'Tier'.padEnd(8) +
+      'Remaining'.padEnd(16) +
+      'Used'.padEnd(14) +
+      'Source / Status'
+  );
+  console.log('─'.repeat(84));
+
+  for (const { tier, res } of results) {
+    const symbol = res.currency === 'CNY' ? '¥' : '$';
+    let remStr = '-';
+    if (res.status === 'ok') {
+      remStr = res.unlimited
+        ? '∞ Unlimited'
+        : res.remaining !== undefined
+          ? `${symbol}${res.remaining.toFixed(2)}`
+          : '-';
+    } else if (res.status === 'unsupported') {
+      remStr = 'N/A';
+    } else {
+      remStr = 'ERR';
+    }
+    const usedStr =
+      res.status === 'ok' && res.totalUsed !== undefined ? `${symbol}${res.totalUsed.toFixed(2)}` : '-';
+    const detail =
+      res.status === 'ok'
+        ? `✅ ${res.source || 'ok'}${res.expiresAt ? ` (exp ${res.expiresAt.slice(0, 10)})` : ''}`
+        : res.status === 'unsupported'
+          ? '⚪ Unsupported (no public billing API)'
+          : `❌ ${res.error || 'Error'}`;
+
+    console.log(
+      res.displayName.slice(0, 22).padEnd(24) +
+        `T${tier}`.padEnd(8) +
+        remStr.padEnd(16) +
+        usedStr.padEnd(14) +
+        detail
+    );
+  }
+  console.log('');
+}

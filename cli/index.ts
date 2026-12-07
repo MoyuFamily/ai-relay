@@ -50,6 +50,7 @@ Quick Start:
 
 Multi-Relay Diagnostics:
   airelay test [model]           Benchmark connectivity & TTFT across relays
+  airelay balance                Check remaining credits across configured relays
   airelay logs -f                Stream real-time routing & failover logs
 
 Sync with Cloud / Self-Hosted Admin (optional):
@@ -88,6 +89,15 @@ program
   .action(async (model: string | undefined, options: { config?: string }) => {
     const { testRelaysCommand } = await import('./lib/relay-tools.js');
     await testRelaysCommand(model, options);
+  });
+
+program
+  .command('balance')
+  .description('Probe remaining balance across configured relays (NewAPI/OneAPI, OpenRouter, DeepSeek, SiliconFlow)')
+  .option('-c, --config <source>', 'Config source (URL or file path)')
+  .action(async (options: { config?: string }) => {
+    const { balanceRelaysCommand } = await import('./lib/relay-tools.js');
+    await balanceRelaysCommand(options);
   });
 
 program
