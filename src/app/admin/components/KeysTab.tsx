@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef } from 'react';
 import dynamic from 'next/dynamic';
-import type { AdminData } from '../types';
+import type { AdminData, ProviderBalanceInfo, ProviderKeyInfo } from '../types';
 import type { KeyTestResult } from '../adminHandlers';
 import ProviderTable from './ProviderTable';
 import ProviderConfigEditor from './ProviderConfigEditor';
@@ -32,7 +32,33 @@ interface KeysTabProps {
   t: any;
   selectedProvider: string | null;
   setSelectedProvider: (provider: string | null) => void;
-  providerKeys: Array<{ hash: string; masked: string; source: string }> | null;
+  providerKeys: ProviderKeyInfo[] | null;
+  providerBalances?: Record<string, ProviderBalanceInfo>;
+  balancesLoading?: boolean;
+  onRefreshBalances?: (providerId?: string, forceRefresh?: boolean) => Promise<void>;
+  onUpdateProviderSettings?: (
+    providerId: string,
+    patch: {
+      enabled?: boolean;
+      tier?: 1 | 2 | 3;
+      weight?: number;
+      priceMultiplier?: number;
+      modelMapping?: Record<string, string>;
+    }
+  ) => Promise<void>;
+  onUpdateKeyMeta?: (
+    providerId: string,
+    hash: string,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      weight?: number;
+      expiresAt?: string;
+      clearExpiresAt?: boolean;
+      status?: 'active' | 'exhausted' | 'invalid';
+      restore?: boolean;
+    }
+  ) => Promise<void>;
   providerFallbacks: {
     current: string[];
     staticDefault: string | null;
@@ -112,6 +138,11 @@ export default function KeysTab(props: KeysTabProps) {
     onFetchProviderModels,
     onImportProviderLink,
     onDeleteCustomProvider,
+    providerBalances = {},
+    balancesLoading = false,
+    onRefreshBalances,
+    onUpdateProviderSettings,
+    onUpdateKeyMeta,
     apiKey,
   } = props;
 
@@ -333,6 +364,11 @@ export default function KeysTab(props: KeysTabProps) {
           setEditingCustomProvider={setEditingCustomProvider}
           setCustomProviderModalOpen={setCustomProviderModalOpen}
           onDeleteCustomProvider={onDeleteCustomProvider}
+          onUpdateProviderSettings={onUpdateProviderSettings}
+          onUpdateKeyMeta={onUpdateKeyMeta}
+          providerBalance={selectedProvider ? providerBalances[selectedProvider] : undefined}
+          onRefreshBalance={onRefreshBalances && selectedProvider ? () => onRefreshBalances(selectedProvider, true) : undefined}
+          apiKey={apiKey}
         />
       </div>
 
@@ -344,6 +380,10 @@ export default function KeysTab(props: KeysTabProps) {
         setCustomProviderModalOpen={setCustomProviderModalOpen}
         onOpenQuickAdd={openQuickAdd}
         onImportProviderLink={onImportProviderLink}
+        providerBalances={providerBalances}
+        balancesLoading={balancesLoading}
+        onRefreshBalances={onRefreshBalances}
+        onUpdateProviderSettings={onUpdateProviderSettings}
         operationLoading={operationLoading}
         apiKey={apiKey}
         lang={lang}

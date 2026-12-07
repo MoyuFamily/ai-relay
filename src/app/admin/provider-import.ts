@@ -6,6 +6,7 @@ export interface ProviderImportPayload {
   id: string;
   baseUrl: string;
   apiKey: string;
+  apiKeys?: string[];
   userAgent?: string | null;
 }
 
@@ -149,6 +150,28 @@ export function parseProviderImportLink(input: string): ProviderImportPayload {
       baseUrl,
       apiKey,
     };
+  }
+
+  // 3. Smart free-text extraction (e.g. pasted URL + sk-xxx keys from chat/relay dashboard)
+  if (!value.startsWith('cherrystudio://')) {
+    const urlMatch = value.match(/https?:\/\/[^\s"'<>`)\]]+/i);
+    const keyMatches = Array.from(
+      new Set(
+        (value.match(/\b(?:sk-[A-Za-z0-9._-]{12,}|AIza[0-9A-Za-z_-]{20,}|gsk_[A-Za-z0-9]{16,})\b/g) || [])
+          .map((k) => k.trim())
+      )
+    );
+    if (urlMatch && keyMatches.length > 0) {
+      const cleanedBase = urlMatch[0].replace(/[),.;]+$/, '').replace(/\/+$/, '');
+      if (cleanedBase.startsWith('https://')) {
+        return {
+          id: deriveProviderIdFromBaseUrl(cleanedBase),
+          baseUrl: cleanedBase,
+          apiKey: keyMatches[0],
+          apiKeys: keyMatches,
+        };
+      }
+    }
   }
 
   let url: URL;

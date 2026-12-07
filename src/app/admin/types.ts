@@ -2,12 +2,46 @@
 // AI Relay Admin — Shared Type Definitions
 // ============================================================
 
+export interface ProviderKeyInfo {
+  hash: string;
+  masked: string;
+  source: string;
+  label?: string;
+  enabled?: boolean;
+  weight?: number;
+  expiresAt?: string;
+  status?: 'active' | 'exhausted' | 'invalid';
+  statusReason?: string;
+  statusUpdatedAt?: string;
+  cooldownUntil?: number | null;
+}
+
+export interface ProviderBalanceInfo {
+  provider: string;
+  displayName: string;
+  status: 'ok' | 'unsupported' | 'error' | 'no_keys';
+  source?: 'newapi' | 'openrouter' | 'deepseek' | 'siliconflow';
+  currency?: 'USD' | 'CNY';
+  totalGranted?: number;
+  totalUsed?: number;
+  remaining?: number;
+  unlimited?: boolean;
+  expiresAt?: string;
+  checkedAt: string;
+  error?: string;
+}
+
 export interface ProviderInfo {
   name: string;
   id: string;
   keyCount: number;
   availableKeys: number;
   configured: boolean;
+  enabled?: boolean;
+  tier?: 1 | 2 | 3;
+  weight?: number;
+  priceMultiplier?: number;
+  modelMapping?: Record<string, string>;
   modelPrefixes: string[];
   models?: Array<{
     id: string;
@@ -24,7 +58,7 @@ export interface ProviderInfo {
   }>;
   isCustom?: boolean;
   baseUrl?: string;
-  headerFormat?: 'openai' | 'anthropic' | 'azure';
+  headerFormat?: 'openai' | 'anthropic' | 'azure' | 'gemini';
   envKeyField?: string;
   userAgent?: string;
   errors?: Record<string, number>;
@@ -34,10 +68,29 @@ export interface ProviderInfo {
   }>;
 }
 
+export interface FailoverStatsInfo {
+  today: {
+    failoverSaved: number;
+    estimatedSavedUsd: number;
+  };
+  total: {
+    failoverSaved: number;
+    estimatedSavedUsd: number;
+  };
+  recentEvents: Array<{
+    ts: string;
+    model: string;
+    fromProvider: string;
+    toProvider: string;
+    reason?: string;
+  }>;
+}
+
 export interface AdminData {
   status: string;
   timestamp: string;
   providers: ProviderInfo[];
+  failoverStats?: FailoverStatsInfo;
   usage: {
     requests: number;
     tokens: number;

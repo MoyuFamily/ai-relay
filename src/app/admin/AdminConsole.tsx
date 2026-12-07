@@ -83,6 +83,7 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
     loading, setLoading,
     selectedProvider, setSelectedProvider,
     providerKeys, providerFallbacks,
+    providerBalances, balancesLoading,
     newKeyInput, setNewKeyInput,
     operationLoading,
     configMessage, setConfigMessage,
@@ -108,6 +109,9 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
     handleSaveCustomProvider,
     handleImportProviderLink,
     handleDeleteCustomProvider,
+    handleRefreshBalances,
+    handleUpdateProviderSettings,
+    handleUpdateKeyMeta,
   } = useAdminHandlers(apiKey, t);
 
   // Load language settings on mount
@@ -1057,6 +1061,11 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
             onFetchProviderModels={handleFetchProviderModels}
             onImportProviderLink={handleImportProviderLink}
             onDeleteCustomProvider={handleDeleteCustomProvider}
+            providerBalances={providerBalances}
+            balancesLoading={balancesLoading}
+            onRefreshBalances={handleRefreshBalances}
+            onUpdateProviderSettings={handleUpdateProviderSettings}
+            onUpdateKeyMeta={handleUpdateKeyMeta}
             apiKey={apiKey}
           />
         )}

@@ -54,6 +54,7 @@ Multi-Relay Diagnostics:
   airelay logs -f                Stream real-time routing & failover logs
 
 Sync with Cloud / Self-Hosted Admin (optional):
+  npx @moyutech/airelay connect https://your-relay.example.com --code AR-XXXX-XXXX
   airelay login https://your-relay.example.com && airelay start -d
 
 Docs & Free 1-Click Web Console:
@@ -98,6 +99,21 @@ program
   .action(async (options: { config?: string }) => {
     const { balanceRelaysCommand } = await import('./lib/relay-tools.js');
     await balanceRelaysCommand(options);
+  });
+
+program
+  .command('connect <cloud-url>')
+  .description('One-line cloud-to-local setup: bind with --code, sync config, start daemon & detect cc/codex/agy')
+  .option('--code <code>', 'One-time connect code generated from Admin -> Local Relay')
+  .option('--no-start', 'Bind device without auto-starting the background daemon')
+  .action(async (cloudUrl: string, options: { code?: string; start?: boolean }) => {
+    const { connect } = await import('./local/login.js');
+    await connect(cloudUrl, {
+      device_name: os.hostname(),
+      platform: os.platform(),
+      code: options.code,
+      noStart: options.start === false,
+    });
   });
 
 program

@@ -11,6 +11,8 @@ interface ProviderInfo {
   keyCount: number;
   availableKeys: number;
   configured: boolean;
+  enabled?: boolean;
+  tier?: 1 | 2 | 3;
   modelPrefixes: string[];
   models?: Array<{
     id: string;
@@ -27,6 +29,17 @@ interface AdminData {
   status: string;
   timestamp: string;
   providers: ProviderInfo[];
+  failoverStats?: {
+    today: { failoverSaved: number; estimatedSavedUsd: number };
+    total: { failoverSaved: number; estimatedSavedUsd: number };
+    recentEvents: Array<{
+      ts: string;
+      model: string;
+      fromProvider: string;
+      toProvider: string;
+      reason?: string;
+    }>;
+  };
   usage: {
     requests: number;
     tokens: number;
@@ -126,6 +139,100 @@ function OverviewTab({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+      {/* Multi-Relay Failover Saved & Pool Summary */}
+      {(() => {
+        const activeProviders = data.providers.filter((p) => (p.configured || p.keyCount > 0) && p.enabled !== false);
+        const t1Count = activeProviders.filter((p) => (p.tier ?? 2) === 1).length;
+        const t2Count = activeProviders.filter((p) => (p.tier ?? 2) === 2).length;
+        const t3Count = activeProviders.filter((p) => (p.tier ?? 2) === 3).length;
+        const failoverToday = data.failoverStats?.today?.failoverSaved ?? 0;
+        const failoverTotal = data.failoverStats?.total?.failoverSaved ?? 0;
+        const recentFailovers = data.failoverStats?.recentEvents ?? [];
+
+        return (
+          <section className="glass-panel" style={{ border: '1px solid rgba(16, 185, 129, 0.22)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', marginBottom: '1rem' }}>
+              <h2 style={{ fontSize: '1.15rem', margin: 0, color: '#fff', fontWeight: 600 }}>
+                🛡️ {lang === 'zh' ? '多中转自动兜底与池状态' : 'Multi-Relay Failover & Pool Status'}
+              </h2>
+              <span style={{ fontSize: '0.78rem', color: '#6ee7b7' }}>
+                {lang === 'zh'
+                  ? `活跃站点 ${activeProviders.length} 个（T1 优先: ${t1Count} · T2 常规: ${t2Count} · T3 兜底: ${t3Count}）`
+                  : `${activeProviders.length} active relays (T1: ${t1Count} · T2: ${t2Count} · T3: ${t3Count})`}
+              </span>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem' }}>
+              <div className="stat-card">
+                <span style={{ color: '#9ca3af', fontSize: '0.82rem' }}>
+                  {lang === 'zh' ? '今日自动兜底救回' : 'Failover Saved (Today)'}
+                </span>
+                <div style={{ fontSize: '1.7rem', fontWeight: 'bold', marginTop: '0.35rem', color: '#34d399' }}>
+                  {fmtNum(failoverToday)}
+                </div>
+              </div>
+              <div className="stat-card">
+                <span style={{ color: '#9ca3af', fontSize: '0.82rem' }}>
+                  {lang === 'zh' ? '累计自动兜底救回' : 'Failover Saved (Total)'}
+                </span>
+                <div style={{ fontSize: '1.7rem', fontWeight: 'bold', marginTop: '0.35rem', color: '#60a5fa' }}>
+                  {fmtNum(failoverTotal)}
+                </div>
+              </div>
+              <div className="stat-card">
+                <span style={{ color: '#9ca3af', fontSize: '0.82rem' }}>
+                  {lang === 'zh' ? '可用 Key 池总量' : 'Healthy Keys Ready'}
+                </span>
+                <div style={{ fontSize: '1.7rem', fontWeight: 'bold', marginTop: '0.35rem', color: '#f3f4f6' }}>
+                  {fmtNum(activeProviders.reduce((sum, p) => sum + p.availableKeys, 0))}
+                  <span style={{ color: '#64748b', fontSize: '0.95rem', fontWeight: 'normal' }}>
+                    {' / '}{fmtNum(activeProviders.reduce((sum, p) => sum + p.keyCount, 0))}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {recentFailovers.length > 0 && (
+              <div style={{ marginTop: '1rem', paddingTop: '0.85rem', borderTop: '1px solid rgba(255,255,255,0.06)' }}>
+                <div style={{ fontSize: '0.8rem', color: '#9ca3af', marginBottom: '0.5rem', fontWeight: 600 }}>
+                  {lang === 'zh' ? '最近自动切换记录' : 'Recent Automatic Failovers'}
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                  {recentFailovers.slice(0, 4).map((ev, idx) => (
+                    <div
+                      key={`${ev.ts}-${idx}`}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '0.6rem',
+                        flexWrap: 'wrap',
+                        fontSize: '0.78rem',
+                        padding: '0.35rem 0.6rem',
+                        borderRadius: '6px',
+                        backgroundColor: 'rgba(16, 185, 129, 0.06)',
+                        border: '1px solid rgba(16, 185, 129, 0.14)',
+                      }}
+                    >
+                      <span style={{ color: '#e2e8f0' }}>
+                        <code style={{ color: '#fca5a5' }}>{ev.fromProvider}</code>
+                        {' → '}
+                        <code style={{ color: '#6ee7b7' }}>{ev.toProvider}</code>
+                        {' · '}
+                        <span style={{ color: '#93c5fd' }}>{ev.model}</span>
+                      </span>
+                      <span style={{ color: '#64748b', fontSize: '0.72rem' }}>
+                        {new Date(ev.ts).toLocaleTimeString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
+
       {/* Quota Status */}
       <section className="glass-panel">
         <h2 style={{ fontSize: '1.25rem', marginTop: 0, marginBottom: '1.25rem', color: '#fff', fontWeight: 600 }}>

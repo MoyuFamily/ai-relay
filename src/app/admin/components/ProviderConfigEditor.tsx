@@ -1,9 +1,10 @@
 'use client';
 
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { AdminData } from '../types';
+import type { AdminData, ProviderBalanceInfo, ProviderKeyInfo } from '../types';
 import type { KeyTestResult } from '../adminHandlers';
 import { findProviderTemplate } from './provider-templates';
+import { adminApiUrl } from '../lib/api-url';
 
 interface ProviderConfigEditorProps {
   data: AdminData;
@@ -11,7 +12,7 @@ interface ProviderConfigEditorProps {
   t: any;
   selectedProvider: string | null;
   setSelectedProvider: (provider: string | null) => void;
-  providerKeys: Array<{ hash: string; masked: string; source: string }> | null;
+  providerKeys: ProviderKeyInfo[] | null;
   providerFallbacks: {
     current: string[];
     staticDefault: string | null;
@@ -41,6 +42,32 @@ interface ProviderConfigEditorProps {
   setEditingCustomProvider: (val: any) => void;
   setCustomProviderModalOpen: (val: boolean) => void;
   onDeleteCustomProvider: (name: string, skipConfirm?: boolean) => Promise<void>;
+  onUpdateProviderSettings?: (
+    providerId: string,
+    patch: {
+      enabled?: boolean;
+      tier?: 1 | 2 | 3;
+      weight?: number;
+      priceMultiplier?: number;
+      modelMapping?: Record<string, string>;
+    }
+  ) => Promise<void>;
+  onUpdateKeyMeta?: (
+    providerId: string,
+    hash: string,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      weight?: number;
+      expiresAt?: string;
+      clearExpiresAt?: boolean;
+      status?: 'active' | 'exhausted' | 'invalid';
+      restore?: boolean;
+    }
+  ) => Promise<void>;
+  providerBalance?: ProviderBalanceInfo;
+  onRefreshBalance?: () => Promise<void>;
+  apiKey?: string;
 }
 
 export default function ProviderConfigEditor({
@@ -67,6 +94,11 @@ export default function ProviderConfigEditor({
   setEditingCustomProvider,
   setCustomProviderModalOpen,
   onDeleteCustomProvider,
+  onUpdateProviderSettings,
+  onUpdateKeyMeta,
+  providerBalance,
+  onRefreshBalance,
+  apiKey,
 }: ProviderConfigEditorProps) {
   const isZh = lang === 'zh';
   const inputId = useId();
@@ -79,6 +111,24 @@ export default function ProviderConfigEditor({
   const [showTestFailedFallback, setShowTestFailedFallback] = useState(false);
   const [confirmDeleteHash, setConfirmDeleteHash] = useState<string | null>(null);
   const [confirmDeleteProvider, setConfirmDeleteProvider] = useState(false);
+
+  // Multi-relay provider settings state
+  const [tierDraft, setTierDraft] = useState<1 | 2 | 3>(2);
+  const [weightDraft, setWeightDraft] = useState('1');
+  const [multiplierDraft, setMultiplierDraft] = useState('');
+  const [mappingRows, setMappingRows] = useState<Array<{ from: string; to: string }>>([]);
+
+  // Per-key inline metadata editor state
+  const [editingKeyHash, setEditingKeyHash] = useState<string | null>(null);
+  const [keyLabelDraft, setKeyLabelDraft] = useState('');
+  const [keyWeightDraft, setKeyWeightDraft] = useState('1');
+  const [keyExpiresDraft, setKeyExpiresDraft] = useState('');
+
+  // Batch model connectivity & TTFT tester state
+  const [batchTestingModels, setBatchTestingModels] = useState(false);
+  const [modelBatchResults, setModelBatchResults] = useState<
+    Array<{ model: string; ok: boolean; latencyMs: number; message: string }>
+  >([]);
 
   const currentProviderObj = selectedProvider ? data.providers.find((p) => p.id === selectedProvider) : undefined;
   const providerTemplate = selectedProvider ? findProviderTemplate(selectedProvider) : undefined;
@@ -103,7 +153,87 @@ export default function ProviderConfigEditor({
     setConfirmDeleteProvider(false);
     setShowKeyText(false);
     setBatchMode(false);
+    setEditingKeyHash(null);
+    setModelBatchResults([]);
   }, [selectedProvider]);
+
+  useEffect(() => {
+    if (!currentProviderObj) return;
+    setTierDraft((currentProviderObj.tier === 1 || currentProviderObj.tier === 3 ? currentProviderObj.tier : 2));
+    setWeightDraft(String(currentProviderObj.weight ?? 1));
+    setMultiplierDraft(
+      currentProviderObj.priceMultiplier !== undefined ? String(currentProviderObj.priceMultiplier) : ''
+    );
+    const entries = Object.entries(currentProviderObj.modelMapping || {}).map(([from, to]) => ({ from, to }));
+    setMappingRows(entries);
+  }, [currentProviderObj]);
+
+  const handleSaveMultiRelaySettings = async () => {
+    if (!selectedProvider || !onUpdateProviderSettings) return;
+    const weight = Math.min(100, Math.max(1, Math.round(Number(weightDraft) || 1)));
+    const mult = multiplierDraft.trim() ? Number(multiplierDraft.trim()) : undefined;
+    await onUpdateProviderSettings(selectedProvider, {
+      tier: tierDraft,
+      weight,
+      ...(mult !== undefined && Number.isFinite(mult) && mult >= 0 ? { priceMultiplier: mult } : {}),
+    });
+  };
+
+  const handleSaveModelMapping = async () => {
+    if (!selectedProvider || !onUpdateProviderSettings) return;
+    const mapping: Record<string, string> = {};
+    for (const row of mappingRows) {
+      if (row.from.trim() && row.to.trim()) {
+        mapping[row.from.trim()] = row.to.trim();
+      }
+    }
+    await onUpdateProviderSettings(selectedProvider, { modelMapping: mapping });
+  };
+
+  const handleBatchTestModels = async () => {
+    if (!selectedProvider || !providerKeys || providerKeys.length === 0 || !apiKey) return;
+    const targetModels = providerModels.slice(0, 8).map((m) => m.id);
+    if (targetModels.length === 0) return;
+    const testHash = providerKeys.find((k) => k.enabled !== false && (k.status || 'active') === 'active')?.hash || providerKeys[0].hash;
+    setBatchTestingModels(true);
+    setModelBatchResults([]);
+    try {
+      const results = await Promise.all(
+        targetModels.map(async (modelId) => {
+          const started = performance.now();
+          try {
+            const res = await fetch(adminApiUrl(`/api/admin/providers/${selectedProvider}/keys/test`), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({ hash: testHash, model: modelId }),
+            });
+            const data = await res.json().catch(() => ({}));
+            const latencyMs = Math.round(performance.now() - started);
+            return {
+              model: modelId,
+              ok: Boolean(res.ok && data.valid),
+              latencyMs,
+              message: data.valid ? 'OK' : (data.error || `HTTP ${data.status || res.status}`),
+            };
+          } catch (err) {
+            return {
+              model: modelId,
+              ok: false,
+              latencyMs: Math.round(performance.now() - started),
+              message: err instanceof Error ? err.message : 'Request failed',
+            };
+          }
+        })
+      );
+      results.sort((a, b) => (a.ok === b.ok ? a.latencyMs - b.latencyMs : a.ok ? -1 : 1));
+      setModelBatchResults(results);
+    } finally {
+      setBatchTestingModels(false);
+    }
+  };
 
   useEffect(() => {
     if (inputKeyCount > 1 && !batchMode) {
@@ -670,7 +800,7 @@ export default function ProviderConfigEditor({
               border: '1px solid rgba(255, 255, 255, 0.07)',
               borderRadius: '10px',
               backgroundColor: 'rgba(0, 0, 0, 0.18)',
-              maxHeight: '280px',
+              maxHeight: '340px',
               overflowY: 'auto',
             }}>
               {providerKeys && providerKeys.length > 0 ? (
@@ -678,134 +808,308 @@ export default function ProviderConfigEditor({
                   const isEnv = key.source === 'env';
                   const testResult = keyTestResults[key.hash];
                   const isConfirmingDelete = confirmDeleteHash === key.hash;
+                  const isEditingMeta = editingKeyHash === key.hash;
+                  const isDisabled = key.enabled === false;
+                  const keyStatus = key.status || 'active';
+                  const isExpired = Boolean(key.expiresAt && Date.parse(key.expiresAt) <= Date.now());
+                  const isCooldown = Boolean(key.cooldownUntil && key.cooldownUntil > Date.now());
+                  const needsRestore = keyStatus !== 'active' || isCooldown;
 
                   return (
                     <div
                       key={key.hash}
                       style={{
                         display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
+                        flexDirection: 'column',
                         padding: '0.68rem 0.85rem',
                         borderBottom: '1px solid rgba(255, 255, 255, 0.05)',
-                        gap: '0.65rem',
-                        flexWrap: 'wrap',
+                        gap: '0.5rem',
+                        opacity: isDisabled || isExpired ? 0.65 : 1,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap', minWidth: 0 }}>
-                        <code style={{ fontSize: '0.86rem', color: '#f1f5f9', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
-                          {key.masked}
-                        </code>
-                        <span style={{
-                          fontSize: '0.7rem',
-                          padding: '0.12rem 0.42rem',
-                          borderRadius: '999px',
-                          backgroundColor: isEnv ? 'rgba(59, 130, 246, 0.12)' : 'rgba(16, 185, 129, 0.12)',
-                          color: isEnv ? '#93c5fd' : '#6ee7b7',
-                          border: isEnv ? '1px solid rgba(59, 130, 246, 0.22)' : '1px solid rgba(16, 185, 129, 0.22)',
-                        }}>
-                          {isEnv ? t.keySourceEnv : (isZh ? '已保存' : 'Saved')}
-                        </span>
-
-                        {testResult && (
-                          <span
-                            title={testResult.message}
-                            style={{
-                              fontSize: '0.73rem',
-                              padding: '0.12rem 0.48rem',
-                              borderRadius: '999px',
-                              backgroundColor: testResult.status === 'success' ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
-                              color: testResult.status === 'success' ? '#6ee7b7' : '#fca5a5',
-                              maxWidth: '280px',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {testResult.status === 'success' ? `✅ ${testResult.message}` : `❌ ${testResult.message}`}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap', minWidth: 0 }}>
+                          <code style={{ fontSize: '0.86rem', color: '#f1f5f9', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', textDecoration: isDisabled ? 'line-through' : 'none' }}>
+                            {key.masked}
+                          </code>
+                          {key.label && (
+                            <span style={{
+                              fontSize: '0.7rem',
+                              padding: '0.1rem 0.42rem',
+                              borderRadius: '6px',
+                              backgroundColor: 'rgba(99, 102, 241, 0.16)',
+                              color: '#c7d2fe',
+                              border: '1px solid rgba(99, 102, 241, 0.3)',
+                            }}>
+                              {key.label}
+                            </span>
+                          )}
+                          {(key.weight ?? 1) > 1 && (
+                            <span style={{ fontSize: '0.7rem', color: '#93c5fd', fontWeight: 600 }}>
+                              ×{key.weight}
+                            </span>
+                          )}
+                          <span style={{
+                            fontSize: '0.7rem',
+                            padding: '0.12rem 0.42rem',
+                            borderRadius: '999px',
+                            backgroundColor: isEnv ? 'rgba(59, 130, 246, 0.12)' : 'rgba(16, 185, 129, 0.12)',
+                            color: isEnv ? '#93c5fd' : '#6ee7b7',
+                            border: isEnv ? '1px solid rgba(59, 130, 246, 0.22)' : '1px solid rgba(16, 185, 129, 0.22)',
+                          }}>
+                            {isEnv ? t.keySourceEnv : (isZh ? '已保存' : 'Saved')}
                           </span>
-                        )}
-                      </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                        <button
-                          type="button"
-                          onClick={() => void onTestKey(selectedProvider, key.hash, selectedInputModel || undefined)}
-                          disabled={operationLoading || testingHash !== null}
-                          style={{
-                            padding: '0.28rem 0.6rem',
-                            borderRadius: '6px',
-                            border: '1px solid rgba(59, 130, 246, 0.35)',
-                            backgroundColor: 'rgba(59, 130, 246, 0.1)',
-                            color: '#93c5fd',
-                            fontSize: '0.76rem',
-                            fontWeight: 500,
-                            cursor: operationLoading || testingHash !== null ? 'not-allowed' : 'pointer',
-                            opacity: operationLoading || testingHash !== null ? 0.5 : 1,
-                          }}
-                        >
-                          {testingHash === key.hash ? t.btnTestingKey : t.btnTestKey}
-                        </button>
+                          {keyStatus === 'exhausted' && (
+                            <span title={key.statusReason} style={{ fontSize: '0.7rem', padding: '0.12rem 0.42rem', borderRadius: '999px', backgroundColor: 'rgba(245, 158, 11, 0.16)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.35)' }}>
+                              ⚠️ {isZh ? '余额耗尽(402)' : 'Exhausted'}
+                            </span>
+                          )}
+                          {keyStatus === 'invalid' && (
+                            <span title={key.statusReason} style={{ fontSize: '0.7rem', padding: '0.12rem 0.42rem', borderRadius: '999px', backgroundColor: 'rgba(239, 68, 68, 0.16)', color: '#fca5a5', border: '1px solid rgba(239, 68, 68, 0.35)' }}>
+                              ❌ {isZh ? '已失效(401)' : 'Invalid'}
+                            </span>
+                          )}
+                          {isCooldown && keyStatus === 'active' && (
+                            <span style={{ fontSize: '0.7rem', padding: '0.12rem 0.42rem', borderRadius: '999px', backgroundColor: 'rgba(245, 158, 11, 0.14)', color: '#fcd34d' }}>
+                              ⏳ {isZh ? '冷却中' : 'Cooldown'}
+                            </span>
+                          )}
+                          {isExpired && (
+                            <span style={{ fontSize: '0.7rem', padding: '0.12rem 0.42rem', borderRadius: '999px', backgroundColor: 'rgba(239, 68, 68, 0.14)', color: '#fca5a5' }}>
+                              {isZh ? '已过期' : 'Expired'}
+                            </span>
+                          )}
+                          {key.expiresAt && !isExpired && (
+                            <span style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
+                              exp {key.expiresAt.slice(0, 10)}
+                            </span>
+                          )}
 
-                        {isConfirmingDelete ? (
-                          <>
+                          {testResult && (
+                            <span
+                              title={testResult.message}
+                              style={{
+                                fontSize: '0.73rem',
+                                padding: '0.12rem 0.48rem',
+                                borderRadius: '999px',
+                                backgroundColor: testResult.status === 'success' ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                                color: testResult.status === 'success' ? '#6ee7b7' : '#fca5a5',
+                                maxWidth: '260px',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {testResult.status === 'success' ? `✅ ${testResult.message}` : `❌ ${testResult.message}`}
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                          {onUpdateKeyMeta && needsRestore && (
                             <button
                               type="button"
-                              onClick={() => {
-                                setConfirmDeleteHash(null);
-                                void onDeleteKey(selectedProvider, key.hash, true);
-                              }}
+                              onClick={() => void onUpdateKeyMeta(selectedProvider, key.hash, { restore: true })}
                               disabled={operationLoading}
                               style={{
-                                padding: '0.28rem 0.6rem',
+                                padding: '0.26rem 0.55rem',
                                 borderRadius: '6px',
-                                border: 'none',
-                                backgroundColor: '#dc2626',
-                                color: '#fff',
-                                fontSize: '0.75rem',
-                                fontWeight: 700,
+                                border: '1px solid rgba(16, 185, 129, 0.4)',
+                                backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                                color: '#6ee7b7',
+                                fontSize: '0.74rem',
+                                fontWeight: 600,
                                 cursor: 'pointer',
                               }}
                             >
-                              {isZh ? '确认删除' : 'Confirm'}
+                              ♻️ {isZh ? '恢复' : 'Restore'}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteHash(null)}
-                              style={{
-                                padding: '0.28rem 0.5rem',
-                                borderRadius: '6px',
-                                border: '1px solid rgba(255, 255, 255, 0.12)',
-                                backgroundColor: 'transparent',
-                                color: '#cbd5e1',
-                                fontSize: '0.75rem',
-                                cursor: 'pointer',
-                              }}
-                            >
-                              {t.cancel}
-                            </button>
-                          </>
-                        ) : (
+                          )}
+
+                          {onUpdateKeyMeta && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void onUpdateKeyMeta(selectedProvider, key.hash, { enabled: isDisabled })}
+                                disabled={operationLoading}
+                                style={{
+                                  padding: '0.26rem 0.5rem',
+                                  borderRadius: '6px',
+                                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                                  backgroundColor: isDisabled ? 'rgba(16, 185, 129, 0.12)' : 'rgba(255, 255, 255, 0.04)',
+                                  color: isDisabled ? '#6ee7b7' : '#94a3b8',
+                                  fontSize: '0.74rem',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                {isDisabled ? (isZh ? '启用' : 'On') : (isZh ? '停用' : 'Off')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isEditingMeta) {
+                                    setEditingKeyHash(null);
+                                  } else {
+                                    setEditingKeyHash(key.hash);
+                                    setKeyLabelDraft(key.label || '');
+                                    setKeyWeightDraft(String(key.weight ?? 1));
+                                    setKeyExpiresDraft(key.expiresAt ? key.expiresAt.slice(0, 10) : '');
+                                  }
+                                }}
+                                style={{
+                                  padding: '0.26rem 0.5rem',
+                                  borderRadius: '6px',
+                                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                                  backgroundColor: isEditingMeta ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255, 255, 255, 0.04)',
+                                  color: '#cbd5e1',
+                                  fontSize: '0.74rem',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                🏷️
+                              </button>
+                            </>
+                          )}
+
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteHash(key.hash)}
-                            disabled={operationLoading}
-                            title={isEnv ? t.deleteEnvKeyTitle : t.deleteKvKeyTitle}
+                            onClick={() => void onTestKey(selectedProvider, key.hash, selectedInputModel || undefined)}
+                            disabled={operationLoading || testingHash !== null}
                             style={{
                               padding: '0.28rem 0.6rem',
                               borderRadius: '6px',
-                              border: '1px solid rgba(239, 68, 68, 0.3)',
-                              backgroundColor: 'rgba(239, 68, 68, 0.09)',
-                              color: '#f87171',
+                              border: '1px solid rgba(59, 130, 246, 0.35)',
+                              backgroundColor: 'rgba(59, 130, 246, 0.1)',
+                              color: '#93c5fd',
                               fontSize: '0.76rem',
-                              cursor: operationLoading ? 'not-allowed' : 'pointer',
-                              opacity: operationLoading ? 0.5 : 1,
+                              fontWeight: 500,
+                              cursor: operationLoading || testingHash !== null ? 'not-allowed' : 'pointer',
+                              opacity: operationLoading || testingHash !== null ? 0.5 : 1,
                             }}
                           >
-                            {t.btnDeleteKey}
+                            {testingHash === key.hash ? t.btnTestingKey : t.btnTestKey}
                           </button>
-                        )}
+
+                          {isConfirmingDelete ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteHash(null);
+                                  void onDeleteKey(selectedProvider, key.hash, true);
+                                }}
+                                disabled={operationLoading}
+                                style={{
+                                  padding: '0.28rem 0.6rem',
+                                  borderRadius: '6px',
+                                  border: 'none',
+                                  backgroundColor: '#dc2626',
+                                  color: '#fff',
+                                  fontSize: '0.75rem',
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                {isZh ? '确认删除' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteHash(null)}
+                                style={{
+                                  padding: '0.28rem 0.5rem',
+                                  borderRadius: '6px',
+                                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                                  backgroundColor: 'transparent',
+                                  color: '#cbd5e1',
+                                  fontSize: '0.75rem',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                {t.cancel}
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteHash(key.hash)}
+                              disabled={operationLoading}
+                              title={isEnv ? t.deleteEnvKeyTitle : t.deleteKvKeyTitle}
+                              style={{
+                                padding: '0.28rem 0.6rem',
+                                borderRadius: '6px',
+                                border: '1px solid rgba(239, 68, 68, 0.3)',
+                                backgroundColor: 'rgba(239, 68, 68, 0.09)',
+                                color: '#f87171',
+                                fontSize: '0.76rem',
+                                cursor: operationLoading ? 'not-allowed' : 'pointer',
+                                opacity: operationLoading ? 0.5 : 1,
+                              }}
+                            >
+                              {t.btnDeleteKey}
+                            </button>
+                          )}
+                        </div>
                       </div>
+
+                      {isEditingMeta && onUpdateKeyMeta && (
+                        <div style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '0.5rem',
+                          flexWrap: 'wrap',
+                          padding: '0.5rem 0.65rem',
+                          borderRadius: '8px',
+                          backgroundColor: 'rgba(15, 23, 42, 0.65)',
+                          border: '1px solid rgba(99, 102, 241, 0.25)',
+                          fontSize: '0.78rem',
+                        }}>
+                          <input
+                            type="text"
+                            placeholder={isZh ? '备注标签（如 公益站主号）' : 'Label (e.g. Promo Main)'}
+                            value={keyLabelDraft}
+                            onChange={(e) => setKeyLabelDraft(e.target.value)}
+                            style={{ padding: '0.3rem 0.5rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem', minWidth: '150px' }}
+                          />
+                          <label style={{ color: '#94a3b8', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                            {isZh ? '权重' : 'Wt'}
+                            <input
+                              type="number"
+                              min={1}
+                              max={100}
+                              value={keyWeightDraft}
+                              onChange={(e) => setKeyWeightDraft(e.target.value)}
+                              style={{ width: '56px', padding: '0.3rem 0.4rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
+                            />
+                          </label>
+                          <label style={{ color: '#94a3b8', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                            {isZh ? '到期' : 'Exp'}
+                            <input
+                              type="date"
+                              value={keyExpiresDraft}
+                              onChange={(e) => setKeyExpiresDraft(e.target.value)}
+                              style={{ padding: '0.28rem 0.45rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onUpdateKeyMeta(selectedProvider, key.hash, {
+                                label: keyLabelDraft.trim(),
+                                weight: Math.min(100, Math.max(1, Math.round(Number(keyWeightDraft) || 1))),
+                                ...(keyExpiresDraft.trim()
+                                  ? { expiresAt: new Date(`${keyExpiresDraft.trim()}T23:59:59Z`).toISOString() }
+                                  : { clearExpiresAt: true }),
+                              });
+                              setEditingKeyHash(null);
+                            }}
+                            disabled={operationLoading}
+                            style={{ padding: '0.3rem 0.65rem', borderRadius: '6px', border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer', fontSize: '0.76rem' }}
+                          >
+                            {isZh ? '保存' : 'Save'}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -818,6 +1122,221 @@ export default function ProviderConfigEditor({
               )}
             </div>
           </div>
+
+          {/* Multi-Relay Tier, Weight, Mapping & Batch Model TTFT Panel */}
+          {onUpdateProviderSettings && currentProviderObj && (
+            <div style={{
+              marginTop: '0.5rem',
+              padding: '0.85rem 1rem',
+              borderRadius: '10px',
+              background: 'rgba(15, 23, 42, 0.45)',
+              border: '1px solid rgba(255, 255, 255, 0.08)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.75rem',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                <span style={{ fontSize: '0.84rem', fontWeight: 600, color: '#e2e8f0' }}>
+                  🎛️ {isZh ? '多中转分层与权重设置' : 'Multi-Relay Tier & Routing Policy'}
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  {providerBalance?.status === 'ok' && (
+                    <span style={{ fontSize: '0.78rem', color: '#6ee7b7', fontWeight: 600 }}>
+                      💰 {providerBalance.unlimited
+                        ? '∞ Unlimited'
+                        : `${providerBalance.currency === 'CNY' ? '¥' : '$'}${(providerBalance.remaining ?? 0).toFixed(2)}`}
+                    </span>
+                  )}
+                  {onRefreshBalance && (
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshBalance()}
+                      disabled={operationLoading}
+                      style={{
+                        padding: '0.25rem 0.55rem',
+                        borderRadius: '6px',
+                        border: '1px solid rgba(16, 185, 129, 0.3)',
+                        background: 'rgba(16, 185, 129, 0.1)',
+                        color: '#6ee7b7',
+                        fontSize: '0.74rem',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      🔄 {isZh ? '查余额' : 'Check Balance'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap', fontSize: '0.8rem' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', color: '#cbd5e1' }}>
+                  {isZh ? '优先级分层' : 'Tier'}
+                  <select
+                    value={tierDraft}
+                    onChange={(e) => setTierDraft(Number(e.target.value) as 1 | 2 | 3)}
+                    className="custom-select"
+                    style={{ padding: '0.32rem 1.8rem 0.32rem 0.55rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
+                  >
+                    <option value={1} style={{ background: '#0f172a' }}>{isZh ? 'Tier 1 — 优先消费 (公益/特价)' : 'Tier 1 — Priority (Promo/Cheap)'}</option>
+                    <option value={2} style={{ background: '#0f172a' }}>{isZh ? 'Tier 2 — 常规主力 (默认)' : 'Tier 2 — Regular (Default)'}</option>
+                    <option value={3} style={{ background: '#0f172a' }}>{isZh ? 'Tier 3 — 兜底保障 (官方/高价)' : 'Tier 3 — Backup (Official)'}</option>
+                  </select>
+                </label>
+
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', color: '#cbd5e1' }}>
+                  {isZh ? '同层权重' : 'Weight'}
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={weightDraft}
+                    onChange={(e) => setWeightDraft(e.target.value)}
+                    style={{ width: '60px', padding: '0.3rem 0.45rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
+                  />
+                </label>
+
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', color: '#cbd5e1' }}>
+                  {isZh ? '价格倍率' : 'Price ×'}
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    placeholder="1.0"
+                    value={multiplierDraft}
+                    onChange={(e) => setMultiplierDraft(e.target.value)}
+                    style={{ width: '68px', padding: '0.3rem 0.45rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  onClick={() => void handleSaveMultiRelaySettings()}
+                  disabled={operationLoading}
+                  style={{ padding: '0.32rem 0.75rem', borderRadius: '6px', border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, fontSize: '0.78rem', cursor: 'pointer' }}
+                >
+                  {isZh ? '保存分层配置' : 'Save Policy'}
+                </button>
+              </div>
+
+              {/* Visual modelMapping Editor */}
+              <details>
+                <summary style={{ fontSize: '0.78rem', color: '#93c5fd', cursor: 'pointer', userSelect: 'none' }}>
+                  🔀 {isZh
+                    ? `模型名称映射 (modelMapping · ${mappingRows.length} 条)`
+                    : `Model Name Mapping (${mappingRows.length} rules)`}
+                </summary>
+                <div style={{ marginTop: '0.5rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                  <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                    {isZh
+                      ? '将客户端请求的标准模型名（如 claude-sonnet-5-5）自动改写为此中转站要求的真实上游 ID。'
+                      : 'Rewrite incoming standard model IDs to the exact upstream model ID required by this relay.'}
+                  </div>
+                  {mappingRows.map((row, idx) => (
+                    <div key={idx} style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                      <input
+                        type="text"
+                        placeholder="claude-sonnet-5-5"
+                        value={row.from}
+                        onChange={(e) => setMappingRows((prev) => prev.map((r, i) => (i === idx ? { ...r, from: e.target.value } : r)))}
+                        style={{ flex: 1, minWidth: '140px', padding: '0.3rem 0.5rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem', fontFamily: 'monospace' }}
+                      />
+                      <span style={{ color: '#64748b' }}>→</span>
+                      <input
+                        type="text"
+                        placeholder="upstream-model-id"
+                        value={row.to}
+                        onChange={(e) => setMappingRows((prev) => prev.map((r, i) => (i === idx ? { ...r, to: e.target.value } : r)))}
+                        style={{ flex: 1, minWidth: '140px', padding: '0.3rem 0.5rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem', fontFamily: 'monospace' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setMappingRows((prev) => prev.filter((_, i) => i !== idx))}
+                        style={{ padding: '0.28rem 0.5rem', borderRadius: '6px', border: '1px solid rgba(239,68,68,0.3)', background: 'rgba(239,68,68,0.1)', color: '#fca5a5', cursor: 'pointer', fontSize: '0.74rem' }}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                  <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.2rem' }}>
+                    <button
+                      type="button"
+                      onClick={() => setMappingRows((prev) => [...prev, { from: '', to: '' }])}
+                      style={{ padding: '0.28rem 0.6rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.14)', background: 'rgba(255,255,255,0.05)', color: '#e2e8f0', cursor: 'pointer', fontSize: '0.76rem' }}
+                    >
+                      + {isZh ? '新增映射' : 'Add Mapping'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveModelMapping()}
+                      disabled={operationLoading}
+                      style={{ padding: '0.28rem 0.65rem', borderRadius: '6px', border: 'none', background: '#10b981', color: '#fff', fontWeight: 600, cursor: 'pointer', fontSize: '0.76rem' }}
+                    >
+                      {isZh ? '保存映射' : 'Save Mappings'}
+                    </button>
+                  </div>
+                </div>
+              </details>
+
+              {/* Batch Model Connectivity & TTFT Tester */}
+              {providerModels.length > 0 && providerKeys && providerKeys.length > 0 && apiKey && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => void handleBatchTestModels()}
+                      disabled={batchTestingModels || operationLoading}
+                      style={{
+                        padding: '0.3rem 0.7rem',
+                        borderRadius: '6px',
+                        border: '1px solid rgba(59, 130, 246, 0.35)',
+                        background: 'rgba(59, 130, 246, 0.12)',
+                        color: '#93c5fd',
+                        fontSize: '0.76rem',
+                        fontWeight: 600,
+                        cursor: batchTestingModels ? 'wait' : 'pointer',
+                      }}
+                    >
+                      {batchTestingModels
+                        ? (isZh ? '⏳ 正在批量测速...' : '⏳ Benchmarking models...')
+                        : (isZh ? `⚡ 批量测速前 ${Math.min(providerModels.length, 8)} 个模型` : `⚡ Batch Test Top ${Math.min(providerModels.length, 8)} Models`)}
+                    </button>
+                    {modelBatchResults.length > 0 && (
+                      <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                        {modelBatchResults.filter((r) => r.ok).length} / {modelBatchResults.length} {isZh ? '可用' : 'healthy'}
+                      </span>
+                    )}
+                  </div>
+                  {modelBatchResults.length > 0 && (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '0.4rem' }}>
+                      {modelBatchResults.map((r) => (
+                        <div
+                          key={r.model}
+                          title={r.message}
+                          style={{
+                            padding: '0.35rem 0.55rem',
+                            borderRadius: '6px',
+                            fontSize: '0.74rem',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '0.4rem',
+                            backgroundColor: r.ok ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)',
+                            border: r.ok ? '1px solid rgba(16, 185, 129, 0.25)' : '1px solid rgba(239, 68, 68, 0.25)',
+                            color: r.ok ? '#6ee7b7' : '#fca5a5',
+                          }}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'monospace' }}>
+                            {r.ok ? '✅' : '❌'} {r.model}
+                          </span>
+                          <span style={{ flexShrink: 0, color: '#cbd5e1' }}>{r.latencyMs}ms</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </section>
