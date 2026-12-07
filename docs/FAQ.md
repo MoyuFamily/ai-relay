@@ -66,37 +66,66 @@
 
 ---
 
-## 3. 本地 CLI (`airelay`) 相关
+## 3. 本地 CLI (`airelay`) 与 `cc` / `codex` / `agy`
 
 ### 运行 `airelay` 提示 `command not found`
 
-1. 在项目根目录执行 `pnpm install && pnpm link --global`。
-2. 确认 pnpm 全局 bin 目录已加入 `PATH`（可执行 `pnpm bin -g` 查看路径）。
-3. 或者无需全局链接，直接在仓库内使用：`pnpm run local:start` 或 `pnpm run cli -- --help`。
+1. 推荐直接通过 npm 安装全局命令：`npm install -g @moyutech/airelay`（或免安装直接用 `npx @moyutech/airelay <command>`）。
+2. 从源码开发时可在项目根目录执行 `pnpm install && pnpm link --global`，或运行 `pnpm run cli -- --help`。
 
 ---
 
-### `airelay local:start` 默认监听哪个端口？配置文件在哪里？
+### 如何在本机零污染接入 Claude Code (`cc`)、Codex 和 Antigravity (`agy`)？
 
-- **默认监听地址**：`http://127.0.0.1:3147`（可通过 `--port` 与 `--host` 修改）。
-- **本机配置目录**：`~/.ai-relay/config.json`（Profile）与 `~/.ai-relay/relay-config.json`（由 `airelay init` 生成）。
+- **零污染启动（推荐）**：直接运行 `airelay run cc`、`airelay run codex` 或 `airelay run agy`。AI Relay 会自动检查并拉起本地后台守护进程（`http://127.0.0.1:3147`），仅向子进程注入对应环境变量，不修改 `~/.zshrc`。
+- **持久化配置**：执行 `airelay agent:install <cc | codex | agy>` 自动将配置写入各自原生配置文件（`~/.claude/settings.json`、`~/.codex/config.toml`、`~/.gemini/antigravity-cli/settings.json`），修改前自动备份至 `~/.ai-relay/backups/`；随时可用 `airelay agent:doctor` 体检或 `airelay agent:uninstall` 无损还原。
+- **后台常驻与开机自启**：运行 `airelay start -d`（后台运行）、`airelay logs -f`（实时看路由与故障转移日志）或 `airelay service install`（macOS `launchd` / Linux `systemd --user`）。
+
+---
+
+### `airelay start` 默认监听哪个端口？配置文件在哪里？
+
+- **默认监听地址**：`http://127.0.0.1:3147`（同时开放 `/v1` OpenAI、`/v1/messages` Claude 与 `/v1beta` Gemini Native，可通过 `--port` 与 `--host` 修改）。
+- **本机目录**：`~/.ai-relay/config.json`（Profile）、`~/.ai-relay/relay-config.json`（由 `airelay init` / `airelay add` 管理）与 `~/.ai-relay/logs/relay.log`（守护日志）。
 - **连通性自检**：
   ```bash
   curl http://127.0.0.1:3147/health
-  airelay local:status
+  airelay status
+  airelay test
   ```
 
 ---
 
-### `airelay login` 设备绑定失败或提示未配置密钥？
+### `airelay connect` / `airelay login` 设备绑定失败或提示未配置密钥？
 
 1. 远端实例只要已完成 `/admin` 首次初始化（或配置了 `RELAY_API_KEY` / `DEVICE_TOKEN_SECRET`）即可使用设备绑定。
-2. 打开终端输出的 `/admin/local-relay/verify?code=...` 链接后，输入后台访问密钥点击批准，终端即可在 3 秒内自动完成绑定。
+2. 推荐直接在后台 `/admin/local-relay` 点击 **Generate Connect Command**，复制 `npx @moyutech/airelay connect <url> --code AR-XXXX-XXXX` 在本机一行完成绑定与启动（一次性接入码 10 分钟有效）。
 3. 若远端位于 Nginx / Caddy 等反向代理之后，可在 `/admin` → **辅助工具 → 运行时配置** 中填写「对外访问地址」（或设置 `DEPLOY_URL=https://你的域名`），并确保反代传递 `X-Forwarded-Proto` 与 `X-Forwarded-Host` 请求头。
 
 ---
 
-## 4. 选型对比与公开演示模式
+## 4. 多中转站聚合、分层路由与余额探测
+
+### Tier 1 / 2 / 3 分层路由、`provider/model` 点名与 402/401 自动摘除是如何工作的？
+
+- **自动同模型池与 Tier 分层**：当你配置了多家支持同一模型（如 `claude-sonnet-5-5`）的中转站时，可在后台为站点设置 `Tier 1`（优先消费，如公益/低价站）、`Tier 2`（常规主力）与 `Tier 3`（兜底保障，如官方 Key）。请求会按 **优先级规则 → Tier 1 → Tier 2 → Tier 3** 顺序路由，同层多站按 `weight` 加权轮询；一旦前序站点失败或密钥耗尽，自动无缝切到下一站点并累计到概览页的「自动兜底救回」统计。
+- **显式固定路由（绕过自动选路）**：自定义中转站支持 `site_a/claude-sonnet-5-5`，内置与自定义站点均支持 `openai::gpt-6-luna` 语法，强制指定发往某个站点（不会破坏 OpenRouter 的 `openai/...` 前缀）。
+- **智能错误分诊**：
+  - `429`：优先遵守上游 `Retry-After` 响应头，否则按单 Key 指数退避冷却（`30s → 120s → 600s`）；若错误体明确提示额度/余额耗尽，直接标记为 `exhausted`。
+  - `402` / 额度耗尽：自动将对应 Key 标记为 `exhausted` 并移出轮换池，触发去重 Webhook 告警，同时秒切同模型池下一节点。
+  - `401`：自动标记为 `invalid` 并移出轮换池 + Webhook 告警；在后台密钥列表中可一键点击「♻️ 恢复」重新加入轮换。
+
+---
+
+### 哪些中转站支持统一余额探测与低余额告警？
+
+- 自动识别并探测 **NewAPI / OneAPI / VoAPI**（`/v1/dashboard/billing/subscription` + `/usage`）、**OpenRouter**（`/api/v1/auth/key`）、**DeepSeek**（`/user/balance`）与 **SiliconFlow**（`/v1/user/info`），结果缓存 10 分钟；对没有公开查余额接口的站点（如 OpenAI/Anthropic 官方直连）会优雅显示 `N/A` 而不会报错。
+- 在后台 **Provider 列表** 点击「💰 探测全部余额」，或在本机运行 `airelay balance` 即可一键查看。
+- 配置环境变量 `RELAY_LOW_BALANCE_THRESHOLD_USD=2` 后，定时任务 `/api/cron/probe` 会在 USD 余额低于阈值时自动发送去重 Webhook 告警（企微/飞书/钉钉/Slack）。
+
+---
+
+## 5. 选型对比与公开演示模式
 
 ### AI Relay 与 New API / LiteLLM / OpenRouter 有什么区别？
 
@@ -115,6 +144,6 @@
 
 ---
 
-## 5. 获取更多帮助
+## 6. 获取更多帮助
 
 如果以上内容未能解决你的问题，欢迎前往 [GitHub Issues](https://github.com/MoyuFamily/ai-relay/issues) 提交反馈，并附上部署方式（Vercel / Cloudflare / Docker 自部署 / 本地 CLI）、复现步骤与脱敏后的错误日志。

@@ -39,7 +39,7 @@ Before executing any deployment or maintenance command, follow these non-negotia
 | **Vercel** | Fast cloud deploy, light personal usage | Node.js Fluid Compute (`300s` max on `/v1/*`) | Upstash Redis (`UPSTASH_REDIS_REST_*` or `KV_REST_API_*`) | `vercel.json` Cron (requires `CRON_SECRET`) | `300s` wall-clock cap (defaults: `240s` timeout, `20` concurrent / `50` queue, `4.5MB` body limit), Hobby bandwidth & Redis cmd caps |
 | **Docker / VPS (Disk)** | Single-node self-hosted, zero serverless limits | Standalone Node.js (`next start`) | Atomic JSON on disk (`/app/data/kv-store.json`) | Built-in Node scheduler (`ENABLE_SELF_HOSTED_CRON=true`) | Bound only by host (defaults: `300s` timeout, `20` concurrent / `50` queue) |
 | **Docker / VPS (Postgres)** | Self-hosted with external PostgreSQL | Standalone Node.js (`next start`) | PostgreSQL (`DATABASE_URL`, auto-migrates on boot) | Built-in Node scheduler (`ENABLE_SELF_HOSTED_CRON=true`) | Bound only by host/DB |
-| **Local CLI (`airelay`)** | Laptop coding agents (`codex`, `claude-code`) | Local HTTP (`127.0.0.1:3147`) | Local JSON / env / cloud snapshot sync | 30s config poll + 60s heartbeat | Localhost only by default |
+| **Local CLI (`airelay`)** | Laptop coding agents (`codex`, `cc` / Claude Code, `agy` / Antigravity) | Local HTTP (`127.0.0.1:3147`, `/v1` + `/v1/messages` + `/v1beta`) | Local JSON / env / cloud snapshot sync (`airelay connect --code`) | Daemon (`start -d` / `service install`), 30s config poll + 60s heartbeat | Localhost only by default |
 
 ### 1.2 Storage Auto-Detection Precedence (`src/lib/config/env.ts`)
 
@@ -71,6 +71,7 @@ Understand this exact order before debugging storage issues:
 | `RELAY_DATA_DIR` / `RELAY_STORAGE_PATH` / `RELAY_STORAGE_BACKEND` | Optional (Self-host) | `./data` (`/app/data` in Docker) | Disk storage directory / file path / explicit override (`file` \| `postgres`). |
 | `DEPLOY_URL` | GitHub Actions `cron.yml` / Reverse Proxy | `deployUrl` in Runtime Settings | Public `https://...` URL for GitHub Actions `cron.yml` & device login links. |
 | `ENABLE_SELF_HOSTED_CRON` | Self-host | `true` (auto-off on Vercel/CF) | Enable/disable built-in Node.js background health probes, daily report, cleanup. |
+| `RELAY_LOW_BALANCE_THRESHOLD_USD` | Optional | `0` (disabled) | USD threshold for `/api/cron/probe` low-balance Webhook alerts across supported relays (NewAPI/OneAPI, OpenRouter). |
 | `RELAY_ALLOWED_ORIGINS` (alias `CORS_ORIGINS`) | Optional | `*` | Allowed CORS origins (comma-separated or `*`). |
 | `OPENAI_KEYS`, `CLAUDE_KEYS`, `GEMINI_KEYS`, `DEEPSEEK_KEYS`, `OPENROUTER_KEYS`, `*_BASE_URL` | Optional (Legacy fallback) | Managed in `/admin` / KV | Initial upstream keys/URLs; prefer managing providers & keys in `/admin` UI. |
 | `RELAY_UPSTREAM_TIMEOUT_MS`, `RELAY_FALLBACK_ON_TIMEOUT`, `RELAY_MAX_CONCURRENT`, `RELAY_MAX_QUEUE`, `RELAY_MAX_REQUEST_BYTES`, `ENABLE_REQUEST_LOGS`, `REQUEST_LOGS_MAX_ENTRIES`, `RELAY_KV_*`, `RELAY_DAILY_LIMIT`, `RELAY_MONTHLY_LIMIT` | Optional (Env fallback) | Platform defaults / Runtime Settings | Operational overrides now editable live in `/admin` → Tools → Runtime Settings (env vars act only as fallback defaults). |
@@ -285,26 +286,31 @@ docker run -d --name ai-relay --restart unless-stopped \
 
 ### 3.4 Local CLI (`airelay`)
 
-For non-interactive agent setup on a developer workstation:
+For non-interactive agent setup on a developer workstation (zero-dependency npm package `@moyutech/airelay`, or from repo source via `pnpm run cli -- <cmd>`):
 
 ```bash
-pnpm install
-# Run directly without global link: pnpm run cli -- <cmd>
-# Or register globally: pnpm link --global
+# Install published CLI (or run directly via npx @moyutech/airelay)
+npm install -g @moyutech/airelay
 
-# Non-interactive JSON config
+# Option A: One-line pair with deployed Admin (generate code via POST /api/local/devices/connect-code)
+npx @moyutech/airelay connect https://your-relay.example.com --code AR-XXXX-XXXX
+
+# Option B: Standalone non-interactive local JSON config
 mkdir -p ~/.ai-relay
 cat > ~/.ai-relay/relay-config.json <<'EOF'
 {
   "version": 1,
   "providers": {
-    "openai": {
-      "name": "openai",
-      "displayName": "OpenAI",
-      "baseUrl": "https://api.openai.com/v1",
-      "modelPrefixes": ["gpt-"],
+    "promo_relay": {
+      "name": "promo_relay",
+      "displayName": "Promo Relay (NewAPI)",
+      "baseUrl": "https://relay.example.com/v1",
+      "modelPrefixes": ["gpt-", "claude-", "gemini-"],
       "headerFormat": "openai",
-      "envKeyField": "OPENAI_KEYS",
+      "envKeyField": "PROMO_RELAY_KEYS",
+      "tier": 1,
+      "weight": 2,
+      "priceMultiplier": 0.25,
       "apiKeys": ["sk-REPLACE_ME"]
     }
   },
@@ -313,16 +319,27 @@ cat > ~/.ai-relay/relay-config.json <<'EOF'
 EOF
 chmod 600 ~/.ai-relay/relay-config.json
 
-# Start local relay (default 127.0.0.1:3147)
-pnpm run local:start -- --config ~/.ai-relay/relay-config.json
+# Start background daemon (default 127.0.0.1:3147 — /v1, /v1/messages, /v1beta)
+airelay start -d --config ~/.ai-relay/relay-config.json
 
-# Inspect status / integrate local coding agents
-pnpm run cli -- local:status
-pnpm run cli -- agent:install codex --dry-run
-pnpm run cli -- agent:doctor codex
+# Diagnostics & multi-relay tools
+airelay status
+airelay test
+airelay balance
+
+# Zero-pollution agent launches (no ~/.zshrc pollution)
+airelay run cc
+airelay run codex
+airelay run agy
+
+# Or persist native configs with auto-backup & verify with doctor
+airelay agent:install cc --dry-run
+airelay agent:install codex --dry-run
+airelay agent:install agy --dry-run
+airelay agent:doctor codex
 ```
 
-See [CLI_GUIDE.md](../CLI_GUIDE.md) for cloud device binding (`airelay login`).
+See [CLI_GUIDE.md](../CLI_GUIDE.md) for daemon OS service setup (`airelay service install`), `airelay add`, and `airelay logs -f`.
 
 ---
 
@@ -389,9 +406,11 @@ All `/api/admin/*` routes authenticate with `Authorization: Bearer $ADMIN_KEY` (
 | **First-Time Bootstrap** | `/api/admin/bootstrap` | `GET`, `POST` | Check uninitialized status (`GET`) or atomically lock first-time key (`POST {apiKey?}`) when env keys are unset |
 | **Runtime Settings** | `/api/admin/settings` | `GET`, `PUT` | View/update live settings (`extraClientKeys`, `cronSecret`, `upstreamTimeoutMs`, `fallbackOnTimeout`, `maxConcurrent`, `maxQueue`, `maxRequestBytes`, `enableRequestLogs`, `requestLogsMaxEntries`, `allowLocalKeySync`, `defaultUserAgent`, `deployUrl`, `kvUsageSampleRate`, `kvKeyUsageMode`, `kvKeyUsageSampleRate`, `kvErrorDetailSampleRate`, `streamBytesPerToken`, `keyPoolVersionCheckTtlMs`, `selfHostedProbeIntervalMinutes`, `apiKeyMinLength`) |
 | **Diagnostics** | `/api/admin/setup?refresh=1` | `GET` | Runtime, storage backend, auth/KV checks, provider key counts |
-| **Provider Keys** | `/api/admin/providers/:provider/keys` | `GET`, `POST`, `DELETE` | List masked keys + `hash`; add `{key}` or `{keys:[...]}`; remove `{hash}` or `{key}` |
+| **Provider Keys** | `/api/admin/providers/:provider/keys` | `GET`, `POST`, `PATCH`, `DELETE` | List masked keys + metadata (`label`, `enabled`, `weight`, `expiresAt`, `status`, `cooldownUntil`); add `{key}`/`{keys}`; update/restore `{hash, label?, enabled?, weight?, expiresAt?, restore?}`; remove `{hash}`/`{key}` |
 | **Key Connectivity Test** | `/api/admin/providers/:provider/keys/test` | `POST` | Test `{hash?, key?, model?, prompt?}` against live upstream |
-| **Custom Providers** | `/api/admin/providers` | `POST`, `DELETE` | Register `{name, displayName, baseUrl, headerFormat, modelPrefixes, models}` or delete `{name}` |
+| **Provider Balance** | `/api/admin/providers/balance` | `GET` | Probe cached (10m) or `?refresh=1` credit balances across NewAPI/OneAPI, OpenRouter, DeepSeek & SiliconFlow (`?provider=` optional) |
+| **Custom & Built-In Providers** | `/api/admin/providers` | `POST`, `PATCH`, `DELETE` | Register custom provider (`headerFormat`: `openai` \| `anthropic` \| `azure` \| `gemini`), patch `{name, enabled?, tier?, weight?, priceMultiplier?, modelMapping?}` on any provider, or delete `{name}` |
+| **Local One-Line Connect** | `/api/local/devices/connect-code` & `/exchange` | `POST` | Admin mints 10m single-use `AR-XXXX-XXXX` code (`connect-code`); local CLI exchanges once for `device_id` + `device_token` (`exchange`) |
 | **Fallbacks** | `/api/admin/providers/:provider/fallbacks` | `GET`, `PUT` | View/override provider fallback chain |
 | **Model Aliases** | `/api/admin/aliases` | `GET`, `POST`, `PUT`, `DELETE` | Manage custom aliases (`POST {alias, target}`, `DELETE ?alias=...`) |
 | **Smart Routing** | `/api/admin/routing` | `GET`, `PUT`, `POST` | View status, update strategy (`latency` \| `cost` \| `availability`), reset failures |
