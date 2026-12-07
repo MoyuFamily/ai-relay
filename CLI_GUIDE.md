@@ -1,6 +1,6 @@
 # AI Relay CLI (`airelay`) 使用指南
 
-`airelay` 是 AI Relay 的本机轻量运行时工具。它默认在本机启动 `http://127.0.0.1:3147`，复用与云端完全一致的 Relay 核心转发引擎（多 Key 轮换、Fallback 链、模型别名、OpenAI ↔ Anthropic 跨协议转换），让 Codex、Claude Code、Cursor 等本地工具直接从本机发起上游请求，不消耗 Vercel / Cloudflare 的 Serverless 额度。
+`airelay` 是 AI Relay 的本机轻量运行时工具。它默认在本机启动 `http://127.0.0.1:3147`，完整开放 OpenAI（`/v1`）、Claude（`/v1/messages`）与 Gemini Native（`/v1beta`）三大协议入口，让 **Claude Code (`cc`)**、**Codex**、**Antigravity (`agy`)** 与 Cursor 等本地工具零延迟直连你聚合的多个中转站。
 
 ---
 
@@ -41,13 +41,19 @@ airelay --help
 
 | 命令 | 说明 |
 |------|------|
-| `airelay init` | 交互式初始化向导，快速生成 `~/.ai-relay/relay-config.json` |
-| `airelay login [cloud-url]` | 通过设备授权码流程绑定云端或自部署的 AI Relay 实例（可选） |
-| `airelay local:start` | 启动本机 HTTP 转发服务（默认监听 `127.0.0.1:3147`） |
-| `airelay local:status` | 查看本机设备配置、监听地址与有效配置来源 |
-| `airelay agent:install <agent> [--dry-run]` | 配置本地编程工具（支持 `codex`、`claude-code`；Codex 会自动备份到 `~/.ai-relay/backups/`） |
-| `airelay agent:doctor <agent>` | 检查 `codex` 或 `claude-code` 配置是否正确指向本地 Relay |
-| `airelay agent:uninstall <agent> [--dry-run]` | 移除本地 Relay 配置块 |
+| `airelay init` | 交互式初始化向导，优先引导添加第三方中转站或官方 Key，生成 `~/.ai-relay/relay-config.json` |
+| `airelay add [--paste <text>]` | 快速新增第三方中转站（支持粘贴 Cherry Studio 链接、NewAPI JSON 或群公告纯文本自动提取 URL 与多个 `sk-` Key） |
+| `airelay start [-d]` / `stop` / `restart` | 启动（`-d` 后台守护）、停止或重启本机网关（默认监听 `127.0.0.1:3147`） |
+| `airelay logs [-f]` / `status` | 实时查看带颜色的单行路由/故障转移日志，或查看后台 PID 与配置状态 |
+| `airelay service <install \| uninstall>` | 一键注册/卸载开机自启服务（macOS `launchd` / Linux `systemd --user`） |
+| `airelay run <cc \| codex \| agy>` | **零污染一键启动**（自动拉起后台网关 + 注入作用域环境变量，绝不污染 `~/.zshrc`） |
+| `airelay agent:install <cc \| codex \| agy>` | 持久化配置 `~/.claude/settings.json`、`~/.codex/config.toml` 或 `~/.gemini/antigravity-cli/settings.json`（自动备份至 `~/.ai-relay/backups/`，支持 `--cloud <url>`） |
+| `airelay agent:doctor <cc \| codex \| agy>` | 一键体检客户端配置与本地网关连通性 |
+| `airelay agent:uninstall <cc \| codex \| agy>` | 干净移除 AI Relay 配置块并保留用户原有设置 |
+| `airelay test [model]` | 并发测速所有中转站连通性与 TTFT 首字延迟 |
+| `airelay balance` | 统一探测 NewAPI/OneAPI、OpenRouter、DeepSeek、SiliconFlow 剩余额度 |
+| `airelay connect <url> --code <CODE>` | 一行命令绑定云端/自部署后台、同步配置、启动守护并检测本机 `cc` / `codex` / `agy` |
+| `airelay login [cloud-url]` | 浏览器设备授权码登录云端后台（`local:start` / `local:status` 保留兼容） |
 
 `airelay local:start` 支持的参数：
 - `-c, --config <source>`：指定本地 JSON 配置文件路径或远程快照 URL

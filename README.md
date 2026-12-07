@@ -4,7 +4,7 @@
 
 **Lightweight personal AI API gateway — one endpoint for all your LLM providers**
 
-[![Version](https://img.shields.io/badge/Version-3.2.0-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.3.0-green.svg)](CHANGELOG.md)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-Try%20Now-10b981)](https://airelay.moyuday.com/demo)
 [![npm CLI](https://img.shields.io/npm/v/%40moyutech%2Fairelay?label=npm%20CLI&color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -84,18 +84,23 @@ Deploy https://github.com/MoyuFamily/ai-relay on this server using Docker per do
 </details>
 
 <details>
-<summary><strong>💻 Run Locally (<code>airelay</code> CLI · Direct Local Gateway for Claude Code / Codex)</strong></summary>
+<summary><strong>💻 Run Locally (<code>airelay</code> CLI · Direct Local Gateway for Claude Code / Codex / Antigravity)</strong></summary>
 
 ```bash
-# Run directly with npx (no clone needed)
-npx @moyutech/airelay init && npx @moyutech/airelay local:start
-
-# Or install globally (provides the `airelay` command)
+# Install globally & start background daemon
 npm install -g @moyutech/airelay
-airelay login https://your-relay.example.com && airelay local:start
+airelay init && airelay start -d   # or: airelay add (paste URL + sk- keys)
+
+# Zero-pollution launch (never modifies ~/.zshrc):
+airelay run cc                     # Claude Code (/v1/messages)
+airelay run codex                  # Codex CLI (/v1/responses)
+airelay run agy                    # Antigravity CLI (/v1beta Gemini Native)
+
+# Or one-line sync with your deployed Admin console:
+npx @moyutech/airelay connect https://your-relay.example.com --code AR-XXXX-XXXX
 ```
 
-See [CLI_GUIDE.md](CLI_GUIDE.md) for standalone JSON config and automatic Codex / Claude Code setup.
+See [CLI_GUIDE.md](CLI_GUIDE.md) for daemon management (`service install`, `logs -f`, `test`, `balance`) and persistent agent adapters (`agent:install cc | codex | agy`).
 
 **🤖 Or let your AI Agent set it up**:
 
@@ -130,9 +135,9 @@ claude
 
 ## ✨ Highlights
 
-- **One Endpoint for Every Model**: Built-in OpenAI, Anthropic (Claude), Google Gemini, DeepSeek, OpenRouter, and any OpenAI/Anthropic-compatible upstream — with transparent bidirectional OpenAI ↔ Anthropic translation.
-- **Built for Reliability**: Multi-key round-robin rotation, automatic 429/5xx cooldowns, cycle-safe cross-provider fallback chains, circuit breaking, and smart routing.
-- **Full Visual Admin Console**: Manage provider key pools, extra client keys, model aliases, live relay testing, usage analytics, Slack/Feishu/WeCom/DingTalk webhooks, and 1-click backup/migration.
+- **Personal Multi-Relay Hub**: Aggregate official APIs and third-party NewAPI / OneAPI relays into one unified endpoint with Tier 1→2→3 cost-priority routing, automatic same-model pools, explicit `provider/model` pinning, and unified balance probing.
+- **Tri-Protocol Engine (OpenAI + Claude + Gemini Native)**: Seamless cross-protocol translation across `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1beta/models/{model}:streamGenerateContent` — built for **Claude Code (`cc`)**, **Codex**, and **Antigravity (`agy`)**.
+- **Built for Reliability**: Multi-key weighted rotation, `429` exponential cooldown / `Retry-After`, automatic `402`/`401` key quarantine + Webhook alerts, cycle-safe failover chains, and full visual Admin Console with 1-click backup/migration.
 
 <div align="center">
 <a href="https://airelay.moyuday.com/demo">

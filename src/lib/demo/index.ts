@@ -23,19 +23,32 @@ interface DemoKeyEntry {
   hash: string;
   masked: string;
   source: 'managed';
+  label?: string;
+  enabled?: boolean;
+  weight?: number;
+  expiresAt?: string;
+  status?: 'active' | 'exhausted' | 'invalid';
+  statusReason?: string;
 }
 
 const DEMO_CUSTOM_PROVIDER = {
   name: 'demo_relay_backup',
-  displayName: 'Backup Relay (NewAPI)',
+  displayName: 'Promo Relay (NewAPI · T1)',
   baseUrl: 'https://relay.example.com/v1',
-  modelPrefixes: ['gpt-', 'claude-'],
+  modelPrefixes: ['gpt-', 'claude-', 'gemini-'],
   headerFormat: 'openai' as const,
   isCustom: true,
+  enabled: true,
+  tier: 1 as const,
+  weight: 2,
+  priceMultiplier: 0.25,
+  modelMapping: {
+    'claude-sonnet-5-5': 'claude-sonnet-5-5-202610',
+  },
   models: [
     {
       id: 'gpt-6-luna',
-      displayName: 'GPT-6 Luna (Backup)',
+      displayName: 'GPT-6 Luna (Promo Relay)',
       contextWindow: 1000000,
       maxOutput: 128000,
       supportsStream: true,
@@ -44,7 +57,7 @@ const DEMO_CUSTOM_PROVIDER = {
     },
     {
       id: 'claude-sonnet-5-5',
-      displayName: 'Claude Sonnet 5.5 (Backup)',
+      displayName: 'Claude Sonnet 5.5 (Promo Relay)',
       contextWindow: 1000000,
       maxOutput: 128000,
       supportsStream: true,
@@ -54,29 +67,39 @@ const DEMO_CUSTOM_PROVIDER = {
   ],
 };
 
+const DEMO_PROVIDER_TIERS: Record<string, { tier: 1 | 2 | 3; weight: number; priceMultiplier?: number }> = {
+  demo_relay_backup: { tier: 1, weight: 2, priceMultiplier: 0.25 },
+  deepseek: { tier: 1, weight: 1, priceMultiplier: 0.3 },
+  openrouter: { tier: 2, weight: 1, priceMultiplier: 1.0 },
+  openai: { tier: 3, weight: 1, priceMultiplier: 1.0 },
+  anthropic: { tier: 3, weight: 1, priceMultiplier: 1.0 },
+  google: { tier: 2, weight: 1, priceMultiplier: 1.0 },
+};
+
 const DEMO_KEYS_BY_PROVIDER: Record<string, DemoKeyEntry[]> = {
   openai: [
-    { hash: 'oa9f2a1c0e8b', masked: 'sk-d***a1c0', source: 'managed' },
-    { hash: 'oa4d7e3b9f12', masked: 'sk-d***3b9f', source: 'managed' },
-    { hash: 'oa8c1b5d2e44', masked: 'sk-d***5d2e', source: 'managed' },
+    { hash: 'oa9f2a1c0e8b', masked: 'sk-d***a1c0', source: 'managed', label: 'Official Primary', enabled: true, weight: 2, status: 'active' },
+    { hash: 'oa4d7e3b9f12', masked: 'sk-d***3b9f', source: 'managed', label: 'Team Org #2', enabled: true, weight: 1, status: 'active' },
+    { hash: 'oa8c1b5d2e44', masked: 'sk-d***5d2e', source: 'managed', label: 'Backup Key', enabled: true, weight: 1, status: 'active' },
   ],
   anthropic: [
-    { hash: 'an7b3c9d1e05', masked: 'sk-a***9d1e', source: 'managed' },
-    { hash: 'an2e8f4a6b91', masked: 'sk-a***4a6b', source: 'managed' },
+    { hash: 'an7b3c9d1e05', masked: 'sk-a***9d1e', source: 'managed', label: 'Claude Pro Official', enabled: true, weight: 2, status: 'active' },
+    { hash: 'an2e8f4a6b91', masked: 'sk-a***4a6b', source: 'managed', label: 'Fallback Key', enabled: true, weight: 1, status: 'active' },
   ],
   google: [
-    { hash: 'gg5c1a8d4f20', masked: 'AIza***8d4f', source: 'managed' },
-    { hash: 'gg9e2b7c3a11', masked: 'AIza***7c3a', source: 'managed' },
+    { hash: 'gg5c1a8d4f20', masked: 'AIza***8d4f', source: 'managed', label: 'AI Studio #1', enabled: true, weight: 1, status: 'active' },
+    { hash: 'gg9e2b7c3a11', masked: 'AIza***7c3a', source: 'managed', label: 'AI Studio #2', enabled: true, weight: 1, status: 'active' },
   ],
   deepseek: [
-    { hash: 'ds3f6e1b8c72', masked: 'sk-d***1b8c', source: 'managed' },
-    { hash: 'ds8a4d2c9e15', masked: 'sk-d***2c9e', source: 'managed' },
+    { hash: 'ds3f6e1b8c72', masked: 'sk-d***1b8c', source: 'managed', label: 'DeepSeek Main', enabled: true, weight: 2, status: 'active' },
+    { hash: 'ds8a4d2c9e15', masked: 'sk-d***2c9e', source: 'managed', label: 'DeepSeek Pool #2', enabled: true, weight: 1, status: 'active' },
   ],
   openrouter: [
-    { hash: 'or1d5c8f3b60', masked: 'sk-o***8f3b', source: 'managed' },
+    { hash: 'or1d5c8f3b60', masked: 'sk-o***8f3b', source: 'managed', label: 'OpenRouter Unified', enabled: true, weight: 1, status: 'active' },
   ],
   demo_relay_backup: [
-    { hash: 'bk6a2e9c4d88', masked: 'sk-r***9c4d', source: 'managed' },
+    { hash: 'bk6a2e9c4d88', masked: 'sk-r***9c4d', source: 'managed', label: 'NewAPI Promo #1', enabled: true, weight: 2, expiresAt: '2027-06-30T23:59:59.000Z', status: 'active' },
+    { hash: 'bk9c3f1a7e20', masked: 'sk-r***7e20', source: 'managed', label: 'Trial Key (Depleted)', enabled: true, weight: 1, status: 'exhausted', statusReason: 'HTTP 402 insufficient_quota — auto-quarantined & failed over' },
   ],
 };
 
@@ -279,8 +302,10 @@ function buildDemoAdminOverview() {
   const catalog = getDemoProviderCatalog();
   const providers = Object.entries(catalog).map(([id, cfg]) => {
     const keys = DEMO_KEYS_BY_PROVIDER[id] || [];
+    const tierInfo = DEMO_PROVIDER_TIERS[id] || { tier: 2 as const, weight: 1 };
     const isDegraded = id === 'deepseek';
-    const availableKeys = isDegraded ? Math.max(1, keys.length - 1) : keys.length;
+    const healthyKeyCount = keys.filter((k) => (k.status || 'active') === 'active' && k.enabled !== false).length;
+    const availableKeys = isDegraded ? Math.max(1, healthyKeyCount - 1) : healthyKeyCount;
     return {
       name: cfg.displayName,
       id,
@@ -288,6 +313,11 @@ function buildDemoAdminOverview() {
       availableKeys,
       configured: keys.length > 0,
       isCustom: 'isCustom' in cfg ? Boolean(cfg.isCustom) : false,
+      enabled: true,
+      tier: tierInfo.tier,
+      weight: tierInfo.weight,
+      priceMultiplier: tierInfo.priceMultiplier,
+      modelMapping: 'modelMapping' in cfg ? cfg.modelMapping : undefined,
       modelPrefixes: cfg.modelPrefixes,
       models: cfg.models || [],
       envKeyField: 'envKeyField' in cfg ? cfg.envKeyField : undefined,
@@ -307,11 +337,39 @@ function buildDemoAdminOverview() {
     };
   });
 
+  const now = Date.now();
   return {
     status: 'ok',
     demoMode: true,
-    timestamp: new Date().toISOString(),
+    timestamp: new Date(now).toISOString(),
     providers,
+    failoverStats: {
+      today: { failoverSaved: 19, estimatedSavedUsd: 4.82 },
+      total: { failoverSaved: 428, estimatedSavedUsd: 112.6 },
+      recentEvents: [
+        {
+          ts: new Date(now - 6 * 60_000).toISOString(),
+          model: 'claude-sonnet-5-5',
+          fromProvider: 'demo_relay_backup',
+          toProvider: 'anthropic',
+          reason: 'HTTP 402 insufficient_quota — auto-quarantined & failed over to Tier 3',
+        },
+        {
+          ts: new Date(now - 14 * 60_000).toISOString(),
+          model: 'deepseek-v4-pro',
+          fromProvider: 'deepseek',
+          toProvider: 'openrouter',
+          reason: '429 rate limit cooldown (30s) — seamlessly rescued by Tier 2',
+        },
+        {
+          ts: new Date(now - 52 * 60_000).toISOString(),
+          model: 'gpt-6-luna',
+          fromProvider: 'demo_relay_backup',
+          toProvider: 'openai',
+          reason: 'Upstream 502 transient error — automatic failover',
+        },
+      ],
+    },
     usage: {
       requests: 1284,
       tokens: 3_162_480,
@@ -965,6 +1023,26 @@ export function handleDemoModeRequest(request: Request): Response {
       staticDefaults: [],
       isOverride: chain.length > 0,
       availableModels,
+    });
+  }
+
+  // Provider Balances: GET /api/admin/providers/balance
+  if (pathname === '/api/admin/providers/balance') {
+    const nowIso = new Date().toISOString();
+    const providerFilter = searchParams.get('provider');
+    const allBalances = [
+      { provider: 'demo_relay_backup', displayName: 'Promo Relay (NewAPI · T1)', status: 'ok', source: 'newapi', currency: 'USD', totalGranted: 50, totalUsed: 11.6, remaining: 38.4, expiresAt: '2027-06-30T23:59:59.000Z', checkedAt: nowIso },
+      { provider: 'openrouter', displayName: 'OpenRouter', status: 'ok', source: 'openrouter', currency: 'USD', totalGranted: 25, totalUsed: 6.5, remaining: 18.5, checkedAt: nowIso },
+      { provider: 'deepseek', displayName: 'DeepSeek', status: 'ok', source: 'deepseek', currency: 'CNY', remaining: 42.8, checkedAt: nowIso },
+      { provider: 'openai', displayName: 'OpenAI', status: 'unsupported', checkedAt: nowIso },
+      { provider: 'anthropic', displayName: 'Anthropic', status: 'unsupported', checkedAt: nowIso },
+      { provider: 'google', displayName: 'Google Gemini', status: 'unsupported', checkedAt: nowIso },
+    ];
+    const balances = providerFilter ? allBalances.filter((b) => b.provider === providerFilter) : allBalances;
+    return jsonNoStore({
+      timestamp: nowIso,
+      thresholdUsd: 2,
+      balances,
     });
   }
 

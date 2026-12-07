@@ -8,6 +8,27 @@
 
 （暂无）
 
+## [3.3.0] - 2026-12-07
+
+### Added
+- **Gemini Native 协议引擎（`/v1beta` · Antigravity CLI `agy` 原生适配）**：
+  - 新增云端与本地 CLI `/v1beta/models/{model}:generateContent`、`:streamGenerateContent`（SSE 背压流式转换）与 `GET /v1beta/models`，支持 `x-goog-api-key` 与 `?key=` 鉴权。
+  - 原生直通 Google Gemini 上游，并可将 Gemini 协议自动翻译转发至任意 OpenAI 兼容中转站，让 `agy` 无缝调用全模型池。
+- **本地开发体验全面升级（`codex` / `cc` / `agy` 第一优先）**：
+  - **后台守护与开机自启**：新增 `airelay start -d` / `stop` / `restart` / `logs [-f]` / `status` 与 `airelay service install|uninstall`（macOS `launchd` & Linux `systemd --user`）。
+  - **零污染一键启动**：新增 `airelay run <cc|codex|agy>`，自动拉起本地守护并仅向子进程注入作用域环境变量，不污染 `~/.zshrc`。
+  - **三端持久化适配器**：补齐 `ClaudeAdapter`（`~/.claude/settings.json`）与 `AgyAdapter`（`~/.gemini/antigravity-cli/settings.json`），升级 `CodexAdapter`（支持自动建文件与 `--cloud`），全部支持自动备份、`doctor` 体检与无损 `uninstall`。
+  - **本地多中转工具链**：新增 `airelay add`（支持自由文本粘贴/Cherry Studio/NewAPI JSON）、`airelay test [model]`（并发 TTFT 测速表）、`airelay balance`（余额汇总表）与单行彩色实时转发日志。
+- **多中转站聚合资产模型、自动模型池与智能错误分诊**：
+  - 扩展 `ProviderConfig` / `ProviderOverride`（`enabled` 启停开关、`tier: 1|2|3` 成本分层、`weight` 权重、`priceMultiplier` 倍率、`modelMapping` 映射）与 `ProviderKeyMeta`（`label` 备注、`enabled`、`weight`、`expiresAt` 到期日、`status: active|exhausted|invalid`），全 4 套存储后端兼容并纳入备份恢复。
+  - 实现同模型自动聚合池（Priority Rules → Tier 升序 → 同层加权轮询 + 自动故障转移）及显式固定路由（`provider/model` 与 `provider::model`，完全兼容 OpenRouter 前缀）。
+  - 智能错误分诊：`429` 遵守 `Retry-After` 或指数冷却（`30s → 120s → 600s`），`402` / 额度耗尽即时标为 `exhausted` 并摘除，`401` 即时标为 `invalid` 并摘除，均推送去重 Webhook 告警；新增自动兜底救回统计（`failoverSaved`）。
+- **统一余额探测与低余额告警**：
+  - 新增 `src/lib/billing/balance.ts` 与 `GET /api/admin/providers/balance`，自动识别并查询 NewAPI/OneAPI/VoAPI、OpenRouter、DeepSeek 与 SiliconFlow 余额（10 分钟缓存，不支持站点优雅降级）；集成 `/api/cron/probe` 低余额 Webhook 告警（`RELAY_LOW_BALANCE_THRESHOLD_USD`）。
+- **Admin 多中转管理后台与云端一键接入**：
+  - 升级 `ProviderTable`（Tier 标签、余额列、全站刷新余额与行内启停开关）、`ProviderConfigEditor`（分层/权重配置、可视化 `modelMapping` 编辑器、批量模型 TTFT 测速、单 Key 状态/恢复/备注/权重/到期日编辑）、自由文本智能粘贴导入、`OverviewTab` 自动兜底战绩卡片。
+  - 新增 `/api/local/devices/connect-code`、`/api/local/devices/exchange`（一次性 10 分钟接入码）与 `npx @moyutech/airelay connect <url> --code AR-XXXX-XXXX` 云端到本机一行接入流程；同步升级只读 `/demo` 沙盒数据。
+
 ## [3.2.0] - 2026-12-06
 
 ### Added

@@ -4,7 +4,7 @@
 
 **轻量、开箱即用的个人 AI API 网关 — 一个端点，统一路由所有大模型**
 
-[![Version](https://img.shields.io/badge/Version-3.2.0-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.3.0-green.svg)](CHANGELOG.md)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-10b981)](https://airelay.moyuday.com/demo)
 [![npm CLI](https://img.shields.io/npm/v/%40moyutech%2Fairelay?label=npm%20CLI&color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -84,18 +84,23 @@ docker run -d --name ai-relay --restart unless-stopped \
 </details>
 
 <details>
-<summary><strong>💻 本地 CLI（<code>airelay</code> · 本机直连 Claude Code / Codex）</strong></summary>
+<summary><strong>💻 本地 CLI（<code>airelay</code> · 本机直连 Claude Code / Codex / Antigravity）</strong></summary>
 
 ```bash
-# 免 clone 直接通过 npx 运行
-npx @moyutech/airelay init && npx @moyutech/airelay local:start
-
-# 或全局安装（提供 airelay 命令）
+# 全局安装并后台启动本地网关
 npm install -g @moyutech/airelay
-airelay login https://你的实例地址 && airelay local:start
+airelay init && airelay start -d   # 或 airelay add 直接粘贴中转站地址+Key
+
+# 零污染一键拉起本地编程工具（不改 ~/.zshrc）：
+airelay run cc                     # Claude Code (/v1/messages)
+airelay run codex                  # Codex CLI (/v1/responses)
+airelay run agy                    # Antigravity CLI (/v1beta Gemini Native)
+
+# 或一行命令绑定云端 / 自部署后台并同步全部中转站：
+npx @moyutech/airelay connect https://你的实例地址 --code AR-XXXX-XXXX
 ```
 
-完整离线配置与自动接入指南见 [CLI_GUIDE.md](CLI_GUIDE.md)。
+完整后台守护（`service install`、`logs -f`）、批量测速（`test`）、余额查询（`balance`）与持久化配置（`agent:install cc | codex | agy`）见 [CLI_GUIDE.md](CLI_GUIDE.md)。
 
 **🤖 或直接交给 AI Agent 配置**：
 
@@ -130,9 +135,9 @@ claude
 
 ## ✨ 核心能力
 
-- **全模型统一入口**：原生支持 OpenAI、Claude、Google Gemini、DeepSeek、OpenRouter 及任意兼容中转站，内置 OpenAI ↔ Anthropic 双向无感转换。
-- **高可用容灾路由**：多 Key 自动轮换、429/5xx 冷却退避、跨服务商链式故障转移（防环路）、熔断器与智能路由。
-- **可视化管理后台**：集中管理上游密钥池、多端分发密钥、模型别名、用量监控、实时测试、企微/飞书/钉钉/Slack 告警与一键备份迁移。
+- **个人多中转 Key 聚合管家**：统一收纳官方 API 与多家第三方 NewAPI / OneAPI 中转站，支持 Tier 1→2→3 成本分层路由、自动同模型池故障转移、`provider/model` 显式点名与跨站余额探测。
+- **三协议互通（OpenAI + Claude + Gemini Native）**：完整支持 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 与 `/v1beta/models/{model}:streamGenerateContent`，专为本地 **Claude Code (`cc`)**、**Codex** 与 **Antigravity (`agy`)** 打造。
+- **高可用智能容灾**：多 Key 权重轮换、`429` 指数退避与 `Retry-After`、`402`/`401` 自动摘除与 Webhook 告警、可视 `modelMapping` 映射与完整后台管理控制台。
 
 <div align="center">
 <a href="https://airelay.moyuday.com/demo">
