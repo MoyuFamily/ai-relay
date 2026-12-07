@@ -4,9 +4,18 @@
 // ============================================================
 
 import { NextRequest } from 'next/server';
-import { requireAdminAuth, getManagedKeys, removeManagedKey, setManagedKeys, tryDecodeBase64 } from '@/lib/admin';
+import {
+  requireAdminAuth,
+  getManagedKeys,
+  removeManagedKey,
+  setManagedKeys,
+  getKeyMetaMap,
+  setKeyMeta,
+  deleteKeyMeta,
+  tryDecodeBase64,
+} from '@/lib/admin';
 import { getAllProviders } from '@/lib/providers';
-import { hashKey, updateMemoryKeyPool } from '@/lib/relay';
+import { clearKeyCooldown, getKeyCooldownUntil, hashKey, updateMemoryKeyPool } from '@/lib/relay';
 import { createUsageStorage } from '@/lib/usage/factory';
 
 export const runtime = 'nodejs';
@@ -53,12 +62,26 @@ export async function GET(request: NextRequest, { params }: { params: Params }) 
   // If managed keys exist, those are authoritative; otherwise use env keys
   const source = managedKeys ? 'managed' : 'env';
   const keys = managedKeys ?? envKeys;
+  const metaMap = await getKeyMetaMap(provider, true).catch(() => ({} as Record<string, any>));
 
-  const keyList = keys.map((key) => ({
-    hash: hashKey(key),
-    masked: maskKey(key),
-    source,
-  }));
+  const keyList = keys.map((key) => {
+    const hash = hashKey(key);
+    const meta = metaMap[hash] || {};
+    const cooldownUntil = getKeyCooldownUntil(hash);
+    return {
+      hash,
+      masked: maskKey(key),
+      source,
+      label: meta.label,
+      enabled: meta.enabled !== false,
+      weight: meta.weight ?? 1,
+      expiresAt: meta.expiresAt,
+      status: meta.status || 'active',
+      statusReason: meta.statusReason,
+      statusUpdatedAt: meta.statusUpdatedAt,
+      cooldownUntil,
+    };
+  });
 
   return Response.json({
     provider,
@@ -204,6 +227,79 @@ export async function POST(request: NextRequest, { params }: { params: Params })
 }
 
 /**
+ * PATCH /api/admin/providers/:provider/keys
+ *
+ * Update per-key metadata (label, enabled, weight, expiresAt, status) or restore a quarantined key.
+ * Body: { hash: "...", label?, enabled?, weight?, expiresAt?, clearExpiresAt?, status?, restore? }
+ */
+export async function PATCH(request: NextRequest, { params }: { params: Params }) {
+  const authErr = await requireAdminAuth(request);
+  if (authErr) return authErr;
+
+  const { provider } = await params;
+  const allProviders = await getAllProviders(true);
+  if (!allProviders[provider]) {
+    return Response.json(
+      { error: { message: `Unknown provider: ${provider}`, code: 404 } },
+      { status: 404 }
+    );
+  }
+
+  let body: any;
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json(
+      { error: { message: 'Invalid JSON body', code: 400 } },
+      { status: 400 }
+    );
+  }
+
+  const hash = typeof body.hash === 'string' ? body.hash.trim() : '';
+  if (!hash) {
+    return Response.json(
+      { error: { message: 'Provide body.hash to update key metadata', code: 400 } },
+      { status: 400 }
+    );
+  }
+
+  try {
+    const patch: Record<string, unknown> = {};
+    if (typeof body.label === 'string') patch.label = body.label;
+    if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+    if (typeof body.weight === 'number' && Number.isFinite(body.weight) && body.weight > 0) {
+      patch.weight = Math.min(100, Math.max(1, Math.round(body.weight)));
+    }
+    if (typeof body.expiresAt === 'string') patch.expiresAt = body.expiresAt;
+    if (body.clearExpiresAt === true) patch.clearExpiresAt = true;
+    if (body.restore === true || body.status === 'active') {
+      patch.status = 'active';
+      patch.enabled = body.enabled !== false ? true : false;
+      patch.clearStatusReason = true;
+      clearKeyCooldown(hash);
+    } else if (body.status === 'exhausted' || body.status === 'invalid') {
+      patch.status = body.status;
+      if (typeof body.statusReason === 'string') patch.statusReason = body.statusReason;
+    }
+
+    const updated = await setKeyMeta(provider, hash, patch);
+    return Response.json({
+      success: true,
+      provider,
+      hash,
+      meta: updated,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isStorageUnavailable = /KV storage not configured/i.test(message);
+    return Response.json(
+      { error: { message, code: isStorageUnavailable ? 503 : 500 } },
+      { status: isStorageUnavailable ? 503 : 500 }
+    );
+  }
+}
+
+/**
  * DELETE /api/admin/providers/:provider/keys
  *
  * Remove an API key from a provider.
@@ -262,6 +358,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Params 
     const keyHash = hashKey(body.key!);
     const remaining = await removeManagedKey(provider, body.key!, envKeys);
     updateMemoryKeyPool(provider, remaining);
+    await deleteKeyMeta(provider, keyHash).catch(() => {});
 
     // Clear key errors from storage when a key is deleted
     const usageStorage = await createUsageStorage();

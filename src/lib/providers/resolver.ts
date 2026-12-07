@@ -6,6 +6,7 @@ import type { ProviderConfig } from './types';
 import { PROVIDERS } from './registry';
 import { getDefaultConfigStore } from '../config-store';
 import { findMatchingPriorityRule, type PriorityRule } from '../admin/priority-rules-core';
+import { getProviderOverrides } from '../admin/admin-config';
 import { isCloudflareSync } from '../cf-env';
 
 /**
@@ -79,8 +80,12 @@ function buildProviderLookupIndex(allProviders: Record<string, ProviderConfig>):
   const exactPrefixes = new Map<string, ProviderConfig>();
   const wildcardPrefixes: PrefixIndexEntry[] = [];
 
-  const values = Object.values(allProviders);
-  // Custom providers take precedence on exact model matches
+  const values = Object.values(allProviders).filter((p) => p.enabled !== false);
+  // Sort by tier ascending (1 < 2 < 3, default 2) so lower-tier (cheaper) providers win lookup
+  values.sort((a, b) => (a.tier ?? 2) - (b.tier ?? 2));
+  // Custom providers take precedence on exact model matches within the same tier.
+  // Register declared `models` before `modelMapping` keys so fallback mappings
+  // (e.g. xiaomi mapping mimo-v2.6-flash-coding) never hijack another provider's primary model.
   for (const provider of values) {
     if (!provider.isCustom || !provider.models) continue;
     for (const m of provider.models) {
@@ -99,6 +104,13 @@ function buildProviderLookupIndex(allProviders: Record<string, ProviderConfig>):
       }
     }
   }
+  for (const provider of values) {
+    if (!provider.isCustom || !provider.modelMapping) continue;
+    for (const mappedKey of Object.keys(provider.modelMapping)) {
+      const key = mappedKey.toLowerCase();
+      if (!exactModels.has(key)) exactModels.set(key, provider);
+    }
+  }
 
   for (const provider of values) {
     for (const prefix of provider.modelPrefixes) {
@@ -112,8 +124,12 @@ function buildProviderLookupIndex(allProviders: Record<string, ProviderConfig>):
       }
     }
   }
-  // Sort longest wildcard prefix first so first match wins in O(W)
-  wildcardPrefixes.sort((a, b) => b.lowerPrefix.length - a.lowerPrefix.length);
+  // Sort by tier ascending first, then longest wildcard prefix first
+  wildcardPrefixes.sort((a, b) => {
+    const tierDiff = (a.provider.tier ?? 2) - (b.provider.tier ?? 2);
+    if (tierDiff !== 0) return tierDiff;
+    return b.lowerPrefix.length - a.lowerPrefix.length;
+  });
 
   return { exactModels, exactPrefixes, wildcardPrefixes };
 }
@@ -145,11 +161,20 @@ export async function getAllProviders(forceRefresh = false): Promise<Record<stri
   const loadPromise = (async () => {
     try {
       const store = getDefaultConfigStore();
-      const custom = await store.getProviders(forceRefresh);
-      const merged = { ...PROVIDERS };
+      const [custom, overrides] = await Promise.all([
+        store.getProviders(forceRefresh),
+        getProviderOverrides(forceRefresh).catch(() => ({} as Record<string, Partial<ProviderConfig>>)),
+      ]);
+      const merged: Record<string, ProviderConfig> = {};
+      for (const [name, config] of Object.entries(PROVIDERS)) {
+        const ov = overrides[name];
+        merged[name] = ov ? { ...config, ...ov } : config;
+      }
       for (const [name, config] of Object.entries(custom)) {
+        const ov = overrides[name];
         merged[name] = {
           ...config,
+          ...(ov || {}),
           isCustom: true,
         };
       }
@@ -196,9 +221,15 @@ export function clearProvidersCache(): void {
  * actually support the requested model, rather than every configured provider.
  */
 export function providerSupportsModel(provider: ProviderConfig, lowerModel: string): boolean {
+  if (provider.enabled === false) return false;
   if (provider.models) {
     for (const m of provider.models) {
       if (m.id && m.id.toLowerCase() === lowerModel) return true;
+    }
+  }
+  if (provider.modelMapping) {
+    for (const mappedKey of Object.keys(provider.modelMapping)) {
+      if (mappedKey.toLowerCase() === lowerModel) return true;
     }
   }
   for (const prefix of provider.modelPrefixes) {
@@ -219,6 +250,254 @@ export function providerSupportsModel(provider: ProviderConfig, lowerModel: stri
 }
 
 /**
+ * Parse explicit provider pinning syntax:
+ *   - `provider::model` (always unambiguous, works for built-in and custom providers)
+ *   - `provider/model`  (pins when `provider` exists and is custom, or when no other
+ *                        provider claims `${provider}/` in its modelPrefixes such as OpenRouter)
+ */
+export function parsePinnedProviderModel(
+  model: string,
+  allProviders: Record<string, ProviderConfig>
+): {
+  pinnedProvider: ProviderConfig | null;
+  pinnedName?: string;
+  pinnedDisabled?: boolean;
+  modelName: string;
+} {
+  const doubleColonIdx = model.indexOf('::');
+  if (doubleColonIdx > 0 && doubleColonIdx < model.length - 2) {
+    const candidateName = model.slice(0, doubleColonIdx).trim();
+    const restModel = model.slice(doubleColonIdx + 2).trim();
+    const target = allProviders[candidateName];
+    if (target && restModel) {
+      if (target.enabled === false) {
+        return { pinnedProvider: null, pinnedName: candidateName, pinnedDisabled: true, modelName: restModel };
+      }
+      return { pinnedProvider: target, pinnedName: candidateName, modelName: restModel };
+    }
+  }
+
+  const slashIdx = model.indexOf('/');
+  if (slashIdx > 0 && slashIdx < model.length - 1) {
+    const candidateName = model.slice(0, slashIdx).trim();
+    const restModel = model.slice(slashIdx + 1).trim();
+    const target = allProviders[candidateName];
+    if (target && restModel) {
+      const prefixWithSlash = `${candidateName.toLowerCase()}/`;
+      const claimedByOther = Object.values(allProviders).some(
+        (p) =>
+          p.name !== candidateName &&
+          p.enabled !== false &&
+          p.modelPrefixes.some((pf) => pf.toLowerCase() === prefixWithSlash)
+      );
+      if (target.isCustom || !claimedByOther) {
+        if (target.enabled === false) {
+          return { pinnedProvider: null, pinnedName: candidateName, pinnedDisabled: true, modelName: restModel };
+        }
+        return { pinnedProvider: target, pinnedName: candidateName, modelName: restModel };
+      }
+    }
+  }
+
+  return { pinnedProvider: null, modelName: model };
+}
+
+/** Shared weighted round-robin counters across route bundles (on globalThis). */
+const poolRotationCounters: Map<string, number> = ((globalThis as any).__aiRelayPoolCounters ??=
+  new Map<string, number>());
+
+export function __resetPoolRotationCountersForTests(): void {
+  poolRotationCounters.clear();
+}
+
+/**
+ * Rotate a same-tier provider list using weighted round-robin while returning
+ * all remaining providers in deterministic failover order.
+ */
+function orderSameTierCandidates(
+  bucketKey: string,
+  candidates: ProviderConfig[],
+  advanceCounter: boolean
+): ProviderConfig[] {
+  if (candidates.length <= 1) return candidates;
+
+  // Preserve legacy custom-before-builtin preference when all providers share
+  // default tier 2 with default weight 1 and mix custom + built-in providers.
+  const hasExplicitTierOrWeight = candidates.some(
+    (p) => p.tier !== undefined || (typeof p.weight === 'number' && p.weight > 1)
+  );
+  const customOnly = candidates.filter((p) => p.isCustom);
+  const builtinOnly = candidates.filter((p) => !p.isCustom);
+  if (!hasExplicitTierOrWeight && customOnly.length > 0 && builtinOnly.length > 0) {
+    return [
+      ...orderSameTierCandidates(`${bucketKey}:custom`, customOnly, advanceCounter),
+      ...orderSameTierCandidates(`${bucketKey}:builtin`, builtinOnly, advanceCounter),
+    ];
+  }
+
+  // Build weighted slot list (clamped 1..20 per provider to bound memory)
+  const weightedSlots: number[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const w = Math.min(20, Math.max(1, Math.round(candidates[i].weight ?? 1)));
+    for (let k = 0; k < w; k++) {
+      weightedSlots.push(i);
+    }
+  }
+
+  const counter = poolRotationCounters.get(bucketKey) ?? 0;
+  const startProviderIdx = weightedSlots[counter % weightedSlots.length];
+  if (advanceCounter) {
+    poolRotationCounters.set(bucketKey, (counter + 1) % weightedSlots.length);
+  }
+
+  const ordered: ProviderConfig[] = [candidates[startProviderIdx]];
+  for (let offset = 1; offset < candidates.length; offset++) {
+    ordered.push(candidates[(startProviderIdx + offset) % candidates.length]);
+  }
+  return ordered;
+}
+
+/**
+ * Resolve ALL candidate providers capable of serving a model, ordered by:
+ *   1. Explicit pinning (`provider/model` or `provider::model`)
+ *   2. Priority Rules (`providerOrder`)
+ *   3. Tier ascending (`tier: 1` cheap/promo → `tier: 2` regular → `tier: 3` official/backup)
+ *   4. Weighted round-robin within each tier
+ */
+export function resolveCandidateProvidersFromData(
+  rawOrResolvedModel: string,
+  allProviders: Record<string, ProviderConfig>,
+  priorityRules?: PriorityRule[] | null,
+  options?: { advanceCounter?: boolean }
+): {
+  candidates: ProviderConfig[];
+  effectiveModel: string;
+  pinned: boolean;
+  pinnedDisabled?: boolean;
+  pinnedName?: string;
+} {
+  const pin = parsePinnedProviderModel(rawOrResolvedModel, allProviders);
+  if (pin.pinnedDisabled) {
+    return {
+      candidates: [],
+      effectiveModel: pin.modelName,
+      pinned: true,
+      pinnedDisabled: true,
+      pinnedName: pin.pinnedName,
+    };
+  }
+  if (pin.pinnedProvider) {
+    return {
+      candidates: [pin.pinnedProvider],
+      effectiveModel: pin.modelName,
+      pinned: true,
+      pinnedName: pin.pinnedName,
+    };
+  }
+
+  const lowerModel = rawOrResolvedModel.toLowerCase();
+  const advanceCounter = options?.advanceCounter ?? false;
+  const seen = new Set<string>();
+  const ordered: ProviderConfig[] = [];
+
+  // 1. Priority rules first
+  if (priorityRules && priorityRules.length > 0) {
+    const priorityRule = findMatchingPriorityRule(priorityRules, lowerModel);
+    if (priorityRule) {
+      for (const pName of priorityRule.providerOrder) {
+        const prov = allProviders[pName];
+        if (prov && prov.enabled !== false && !seen.has(prov.name)) {
+          ordered.push(prov);
+          seen.add(prov.name);
+        }
+      }
+    }
+  }
+
+  const supporting = Object.values(allProviders).filter(
+    (p) => !seen.has(p.name) && providerSupportsModel(p, lowerModel)
+  );
+
+  // Within each tier, keep exact-model / exact-prefix matches ahead of shorter wildcard
+  // prefixes when they differ in specificity, while still applying WRR across peer relays.
+  const matchSpecificity = (p: ProviderConfig): number => {
+    if (p.models?.some((m) => m.id?.toLowerCase() === lowerModel)) return 2;
+    if (p.modelMapping && Object.keys(p.modelMapping).some((k) => k.toLowerCase() === lowerModel)) return 2;
+    if (p.modelPrefixes.some((pf) => pf.toLowerCase() === lowerModel)) return 2;
+    return 1;
+  };
+
+  // Group by tier (1, 2, 3)
+  const byTier: Record<1 | 2 | 3, ProviderConfig[]> = { 1: [], 2: [], 3: [] };
+  for (const p of supporting) {
+    const tier: 1 | 2 | 3 = p.tier === 1 || p.tier === 3 ? p.tier : 2;
+    byTier[tier].push(p);
+  }
+
+  for (const tier of [1, 2, 3] as const) {
+    const bucket = byTier[tier];
+    if (bucket.length === 0) continue;
+    const exactBucket = bucket.filter((p) => matchSpecificity(p) === 2).sort((a, b) => a.name.localeCompare(b.name));
+    const wildcardBucket = bucket.filter((p) => matchSpecificity(p) === 1).sort((a, b) => a.name.localeCompare(b.name));
+    const rotated = [
+      ...orderSameTierCandidates(`${lowerModel}:t${tier}:exact`, exactBucket, advanceCounter),
+      ...orderSameTierCandidates(`${lowerModel}:t${tier}:wild`, wildcardBucket, advanceCounter),
+    ];
+    for (const p of rotated) {
+      ordered.push(p);
+      seen.add(p.name);
+    }
+  }
+
+  return {
+    candidates: ordered,
+    effectiveModel: rawOrResolvedModel,
+    pinned: false,
+  };
+}
+
+export async function resolveCandidateProviders(
+  model: string,
+  options?: { advanceCounter?: boolean }
+): Promise<{
+  candidates: ProviderConfig[];
+  effectiveModel: string;
+  pinned: boolean;
+  pinnedDisabled?: boolean;
+  pinnedName?: string;
+}> {
+  const store = getDefaultConfigStore();
+  const [allProviders, priorityRules] = await Promise.all([
+    getAllProviders(),
+    store.getPriorityRules().catch(() => [] as PriorityRule[]),
+  ]);
+
+  // Check pinning BEFORE alias resolution so `site_a/claude-sonnet` resolves alias after stripping prefix
+  const pin = parsePinnedProviderModel(model, allProviders);
+  if (pin.pinnedDisabled) {
+    return {
+      candidates: [],
+      effectiveModel: pin.modelName,
+      pinned: true,
+      pinnedDisabled: true,
+      pinnedName: pin.pinnedName,
+    };
+  }
+  if (pin.pinnedProvider) {
+    const resolvedInner = await resolveModelAlias(pin.modelName);
+    return {
+      candidates: [pin.pinnedProvider],
+      effectiveModel: resolvedInner,
+      pinned: true,
+      pinnedName: pin.pinnedName,
+    };
+  }
+
+  const resolved = await resolveModelAlias(model);
+  return resolveCandidateProvidersFromData(resolved, allProviders, priorityRules, options);
+}
+
+/**
  * Synchronous provider resolution using pre-fetched providers & priority rules
  * plus the precomputed O(1) exact model index.
  */
@@ -227,10 +506,16 @@ export function resolveProviderFromData(
   allProviders: Record<string, ProviderConfig>,
   priorityRules?: PriorityRule[] | null
 ): ProviderConfig | null {
+  const pin = parsePinnedProviderModel(lowerModel, allProviders);
+  if (pin.pinnedDisabled) return null;
+  if (pin.pinnedProvider) return pin.pinnedProvider;
+
   if (priorityRules && priorityRules.length > 0) {
     const priorityRule = findMatchingPriorityRule(priorityRules, lowerModel);
     if (priorityRule) {
-      const preferred = priorityRule.providerOrder.find((providerName) => allProviders[providerName]);
+      const preferred = priorityRule.providerOrder.find(
+        (providerName) => allProviders[providerName] && allProviders[providerName].enabled !== false
+      );
       if (preferred) return allProviders[preferred];
     }
   }
@@ -242,20 +527,41 @@ export function resolveProviderFromData(
       : buildProviderLookupIndex(allProviders);
 
   const exactModelHit = index.exactModels.get(lowerModel);
-  if (exactModelHit) return exactModelHit;
-
   const exactPrefixHit = index.exactPrefixes.get(lowerModel);
   const exactPrefixLen = exactPrefixHit ? lowerModel.length : 0;
 
+  // Check wildcard prefixes: a wildcard only beats exactPrefixHit if it has a strictly
+  // better (lower) tier OR longer prefix.
+  let wildcardHit: ProviderConfig | null = null;
   for (let i = 0; i < index.wildcardPrefixes.length; i++) {
     const entry = index.wildcardPrefixes[i];
-    if (entry.lowerPrefix.length <= exactPrefixLen) break;
     if (lowerModel.startsWith(entry.lowerPrefix)) {
-      return entry.provider;
+      if (!wildcardHit) {
+        wildcardHit = entry.provider;
+      } else if ((entry.provider.tier ?? 2) < (wildcardHit.tier ?? 2)) {
+        wildcardHit = entry.provider;
+      }
     }
   }
 
-  return exactPrefixHit ?? null;
+  const bestExact = exactModelHit ?? exactPrefixHit ?? null;
+  if (bestExact) {
+    if (wildcardHit && (wildcardHit.tier ?? 2) < (bestExact.tier ?? 2)) {
+      return wildcardHit;
+    }
+    if (!exactModelHit && exactPrefixHit && wildcardHit && (wildcardHit.tier ?? 2) === (exactPrefixHit.tier ?? 2)) {
+      // At equal tier, exact prefix match wins over shorter wildcard prefix (e.g. mimo-v2.6-flash-coding vs mimo-)
+      const bestWildcardLen = index.wildcardPrefixes.find(
+        (e) => e.provider === wildcardHit && lowerModel.startsWith(e.lowerPrefix)
+      )?.lowerPrefix.length ?? 0;
+      if (bestWildcardLen > exactPrefixLen) {
+        return wildcardHit;
+      }
+    }
+    return bestExact;
+  }
+
+  return wildcardHit;
 }
 
 /**
@@ -265,11 +571,15 @@ export function resolveProviderFromData(
  */
 export async function resolveProvider(model: string): Promise<ProviderConfig | null> {
   const store = getDefaultConfigStore();
-  const [resolved, allProviders, priorityRules] = await Promise.all([
-    resolveModelAlias(model),
+  const [allProviders, priorityRules] = await Promise.all([
     getAllProviders(),
     store.getPriorityRules().catch(() => [] as PriorityRule[]),
   ]);
+  const pin = parsePinnedProviderModel(model, allProviders);
+  if (pin.pinnedDisabled) return null;
+  if (pin.pinnedProvider) return pin.pinnedProvider;
+
+  const resolved = await resolveModelAlias(model);
   return resolveProviderFromData(resolved.toLowerCase(), allProviders, priorityRules);
 }
 

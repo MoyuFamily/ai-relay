@@ -7,7 +7,8 @@ export {
   transformOpenAIStreamToGeminiSSE,
   estimateGeminiPromptTokens,
 } from './gemini-transform';
-export { selectKey, markCooldown, hashKey, getKeyPool, getKeyPoolStats, initAllKeyPools, updateMemoryKeyPool } from './key-pool';
+export { selectKey, markCooldown, markKeyStatus, recordKeySuccess, clearKeyCooldown, getKeyCooldownUntil, parseRetryAfterMs, hashKey, getKeyPool, getKeyPoolStats, initAllKeyPools, updateMemoryKeyPool, updateMemoryKeyMeta } from './key-pool';
+export { recordFailoverSaved, recordEstimatedCostSavings, getFailoverStatsSummary, type FailoverStatsSummary, type FailoverEvent } from './failover-stats';
 export { transformToAnthropic, buildHeaders } from './transform';
 export {
   checkRateLimit,

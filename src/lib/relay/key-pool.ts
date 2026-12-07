@@ -2,14 +2,19 @@
 // AI API Relay — Key Pool Management & Rotation
 // ============================================================
 
-import type { ApiKey, KeyPool, ProviderConfig } from '../providers/types';
+import type { ApiKey, KeyPool, ProviderConfig, ProviderKeyMeta } from '../providers/types';
 import { getCachedRuntimeSettingsSync } from '../admin/runtime-settings';
+import { getKeyMetaMap, setKeyMeta } from '../admin/admin-config';
 import { getDefaultConfigStore } from '../config-store';
 import { isCloudflareSync, runAfterResponse } from '../cf-env';
+import { sendKeyHealthAlert } from '../webhooks';
 
 interface SharedKeyPoolState {
   keyPools: Map<string, KeyPool>;
   cooldowns: Map<string, number>;
+  consecutive429s: Map<string, number>;
+  keyMetaMaps: Map<string, Record<string, ProviderKeyMeta>>;
+  keyMetaLoadedAt: Map<string, number>;
   lastManagedVersionCheck: Map<string, number>;
   knownManagedVersions: Map<string, number>;
   inflightInit: Map<string, Promise<KeyPool>>;
@@ -19,11 +24,17 @@ interface SharedKeyPoolState {
 const sharedState: SharedKeyPoolState = ((globalThis as any).__aiRelayKeyPoolState ??= {
   keyPools: new Map<string, KeyPool>(),
   cooldowns: new Map<string, number>(),
+  consecutive429s: new Map<string, number>(),
+  keyMetaMaps: new Map<string, Record<string, ProviderKeyMeta>>(),
+  keyMetaLoadedAt: new Map<string, number>(),
   lastManagedVersionCheck: new Map<string, number>(),
   knownManagedVersions: new Map<string, number>(),
   inflightInit: new Map<string, Promise<KeyPool>>(),
   inflightVersionCheck: new Set<string>(),
 });
+sharedState.consecutive429s ??= new Map<string, number>();
+sharedState.keyMetaMaps ??= new Map<string, Record<string, ProviderKeyMeta>>();
+sharedState.keyMetaLoadedAt ??= new Map<string, number>();
 sharedState.inflightInit ??= new Map<string, Promise<KeyPool>>();
 sharedState.inflightVersionCheck ??= new Set<string>();
 
@@ -32,8 +43,13 @@ const keyPools = sharedState.keyPools;
 
 /** Cooldown tracking: key hash → expiry timestamp */
 const cooldowns = sharedState.cooldowns;
+const consecutive429s = sharedState.consecutive429s;
+const keyMetaMaps = sharedState.keyMetaMaps;
+const keyMetaLoadedAt = sharedState.keyMetaLoadedAt;
 
-const COOLDOWN_MS = 60_000; // 60s cooldown after 429/5xx
+const COOLDOWN_MS = 60_000; // Default 60s cooldown after 5xx/403
+const EXPONENTIAL_429_COOLDOWNS_MS = [30_000, 120_000, 600_000] as const; // 30s -> 2m -> 10m
+const KEY_META_TTL_MS = 30_000;
 
 /** Version check interval for managed keys. Full key lists are fetched only when the version changes. */
 const DEFAULT_KEY_VERSION_CHECK_TTL_MS = 30_000;
@@ -239,47 +255,204 @@ export async function getKeyPool(config: ProviderConfig, forceRefresh = false): 
   }
 }
 
+async function ensureKeyMetaLoaded(providerName: string, forceRefresh = false): Promise<Record<string, ProviderKeyMeta>> {
+  const cached = keyMetaMaps.get(providerName);
+  const loadedAt = keyMetaLoadedAt.get(providerName) || 0;
+  if (!forceRefresh && cached && Date.now() - loadedAt < KEY_META_TTL_MS) {
+    return cached;
+  }
+  try {
+    const meta = await getKeyMetaMap(providerName, forceRefresh);
+    keyMetaMaps.set(providerName, meta);
+    keyMetaLoadedAt.set(providerName, Date.now());
+    return meta;
+  } catch {
+    return cached ?? {};
+  }
+}
+
+export function isKeyMetaEligible(meta: ProviderKeyMeta | undefined, now = Date.now()): boolean {
+  if (!meta) return true;
+  if (meta.enabled === false) return false;
+  if (meta.status === 'exhausted' || meta.status === 'invalid') return false;
+  if (meta.expiresAt) {
+    const exp = Date.parse(meta.expiresAt);
+    if (!Number.isNaN(exp) && exp <= now) return false;
+  }
+  return true;
+}
+
 /**
- * Select the next available key using round-robin with cooldown skip.
- * Returns null if all keys are on cooldown.
+ * Parse HTTP Retry-After header (seconds or HTTP-date) into milliseconds.
+ * Returns null if header is absent or unparseable.
+ */
+export function parseRetryAfterMs(headerValue: string | null | undefined, now = Date.now()): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(3_600_000, Math.max(5_000, Math.round(secs * 1000)));
+    }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - now;
+    if (delta > 0) {
+      return Math.min(3_600_000, Math.max(5_000, delta));
+    }
+  }
+  return null;
+}
+
+/**
+ * Select the next available key using weighted round-robin with metadata
+ * filtering (enabled, status, expiry) and cooldown skip.
+ * Returns null if no eligible keys remain.
  */
 export async function selectKey(config: ProviderConfig): Promise<ApiKey | null> {
-  const pool = await getKeyPool(config);
+  const [pool, metaMap] = await Promise.all([
+    getKeyPool(config),
+    ensureKeyMetaLoaded(config.name),
+  ]);
   if (pool.keys.length === 0) return null;
 
   const now = Date.now();
-  const totalKeys = pool.keys.length;
+  const eligibleKeys = pool.keys.filter((k) => isKeyMetaEligible(metaMap[k.hash], now));
+  if (eligibleKeys.length === 0) return null;
 
-  for (let i = 0; i < totalKeys; i++) {
-    const idx = (pool.counter + i) % totalKeys;
-    const candidate = pool.keys[idx];
+  // Build weighted slot list (default weight 1, clamped 1..20)
+  const slots: ApiKey[] = [];
+  for (const key of eligibleKeys) {
+    const rawWeight = metaMap[key.hash]?.weight ?? 1;
+    const weight = Math.min(20, Math.max(1, Math.round(rawWeight)));
+    for (let w = 0; w < weight; w++) {
+      slots.push(key);
+    }
+  }
+
+  const totalSlots = slots.length;
+  for (let i = 0; i < totalSlots; i++) {
+    const idx = (pool.counter + i) % totalSlots;
+    const candidate = slots[idx];
     const cooldownUntil = cooldowns.get(candidate.hash);
 
     if (!cooldownUntil || now >= cooldownUntil) {
-      pool.counter = (idx + 1) % totalKeys;
+      pool.counter = (idx + 1) % totalSlots;
       return candidate;
     }
   }
 
-  // All keys on cooldown — return the one with earliest expiry
-  let earliest = pool.keys[0];
+  // All eligible keys are on cooldown — return the eligible one with earliest expiry
+  let earliest = eligibleKeys[0];
   let earliestTime = cooldowns.get(earliest.hash) || Infinity;
-  for (const key of pool.keys) {
+  for (const key of eligibleKeys) {
     const cd = cooldowns.get(key.hash) || Infinity;
     if (cd < earliestTime) {
       earliest = key;
       earliestTime = cd;
     }
   }
-  pool.counter = (pool.keys.indexOf(earliest) + 1) % totalKeys;
+  pool.counter = (pool.counter + 1) % totalSlots;
   return earliest;
 }
 
 /**
- * Mark a key as on cooldown (called after 429 or 5xx).
+ * Mark a key as on cooldown.
+ * For 429 responses: respects Retry-After header when present, otherwise applies
+ * exponential backoff (30s -> 120s -> 600s) per consecutive 429.
  */
-export function markCooldown(key: ApiKey): void {
-  cooldowns.set(key.hash, Date.now() + COOLDOWN_MS);
+export function markCooldown(
+  key: ApiKey,
+  options?: { durationMs?: number; retryAfterHeader?: string | null; is429?: boolean }
+): number {
+  const now = Date.now();
+  let durationMs = options?.durationMs ?? COOLDOWN_MS;
+  if (options?.is429) {
+    const retryAfterMs = parseRetryAfterMs(options.retryAfterHeader, now);
+    const streak = (consecutive429s.get(key.hash) ?? 0) + 1;
+    consecutive429s.set(key.hash, streak);
+    if (retryAfterMs !== null) {
+      durationMs = retryAfterMs;
+    } else {
+      const idx = Math.min(streak - 1, EXPONENTIAL_429_COOLDOWNS_MS.length - 1);
+      durationMs = EXPONENTIAL_429_COOLDOWNS_MS[idx];
+    }
+  }
+  const until = now + durationMs;
+  cooldowns.set(key.hash, until);
+  return durationMs;
+}
+
+/**
+ * Reset exponential 429 streak after a successful upstream call on this key.
+ */
+export function recordKeySuccess(key: ApiKey): void {
+  consecutive429s.delete(key.hash);
+}
+
+/**
+ * Clear cooldown and 429 streak for a key (e.g., when manually restored in Admin UI).
+ */
+export function clearKeyCooldown(keyHash: string): void {
+  cooldowns.delete(keyHash);
+  consecutive429s.delete(keyHash);
+}
+
+export function getKeyCooldownUntil(keyHash: string): number | null {
+  const until = cooldowns.get(keyHash);
+  if (until !== undefined && Date.now() < until) return until;
+  return null;
+}
+
+/**
+ * Immediately mark a key as `exhausted` (402/quota) or `invalid` (401), remove
+ * it from active rotation in memory, persist the status asynchronously, and emit
+ * a deduplicated webhook alert.
+ */
+export function markKeyStatus(
+  providerName: string,
+  key: ApiKey,
+  status: 'exhausted' | 'invalid',
+  reason: string
+): void {
+  const currentMap = { ...(keyMetaMaps.get(providerName) || {}) };
+  const prev = currentMap[key.hash] || {};
+  currentMap[key.hash] = {
+    ...prev,
+    status,
+    statusReason: reason.slice(0, 200),
+    statusUpdatedAt: new Date().toISOString(),
+  };
+  keyMetaMaps.set(providerName, currentMap);
+  keyMetaLoadedAt.set(providerName, Date.now());
+
+  runAfterResponse(async () => {
+    try {
+      await setKeyMeta(providerName, key.hash, {
+        status,
+        statusReason: reason,
+      });
+    } catch {
+      // KV may be read-only / unconfigured; in-memory removal still protects traffic
+    }
+    try {
+      await sendKeyHealthAlert({
+        provider: providerName,
+        keyHash: key.hash,
+        status,
+        reason,
+      });
+    } catch {
+      // Never fail relay traffic on webhook errors
+    }
+  });
+}
+
+export function updateMemoryKeyMeta(providerName: string, metaMap: Record<string, ProviderKeyMeta>): void {
+  keyMetaMaps.set(providerName, { ...metaMap });
+  keyMetaLoadedAt.set(providerName, Date.now());
 }
 
 /**
@@ -289,7 +462,12 @@ export function markCooldown(key: ApiKey): void {
  */
 export async function initAllKeyPools(configs: Record<string, { envKeyField: string; name: string }>, forceRefresh = false): Promise<void> {
   await Promise.all(
-    Object.values(configs).map((config) => getKeyPool(config as ProviderConfig, forceRefresh))
+    Object.values(configs).map(async (config) => {
+      await Promise.all([
+        getKeyPool(config as ProviderConfig, forceRefresh),
+        ensureKeyMetaLoaded(config.name, forceRefresh),
+      ]);
+    })
   );
 }
 
@@ -301,9 +479,13 @@ export function getKeyPoolStats(): Record<string, { total: number; available: nu
   const stats: Record<string, { total: number; available: number; keyHashes: string[]; cooldownKeyHashes: string[] }> = {};
 
   for (const [name, pool] of keyPools) {
+    const metaMap = keyMetaMaps.get(name) || {};
     const cooldownKeyHashes: string[] = [];
     let available = 0;
     for (const k of pool.keys) {
+      if (!isKeyMetaEligible(metaMap[k.hash], now)) {
+        continue;
+      }
       const cd = cooldowns.get(k.hash);
       if (cd !== undefined && now < cd) {
         cooldownKeyHashes.push(k.hash);
@@ -350,6 +532,9 @@ export function updateMemoryKeyPool(providerName: string, rawKeys: string[], ver
 export function __resetKeyPoolsForTests(): void {
   keyPools.clear();
   cooldowns.clear();
+  consecutive429s.clear();
+  keyMetaMaps.clear();
+  keyMetaLoadedAt.clear();
   lastManagedVersionCheck.clear();
   knownManagedVersions.clear();
   sharedState.inflightInit.clear();
