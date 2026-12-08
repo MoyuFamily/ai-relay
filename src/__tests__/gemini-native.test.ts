@@ -9,7 +9,7 @@ import {
   buildHeaders,
 } from '@/lib/relay';
 import { isGeminiNativeProvider, getUpstreamGeminiUrl, clearProvidersCache } from '@/lib/providers';
-import { POST as geminiActionPost } from '@/app/v1beta/models/[modelAction]/route';
+import { POST as geminiActionPost } from '@/app/v1beta/models/[...modelAction]/route';
 import { GET as geminiModelsGet } from '@/app/v1beta/models/route';
 import { setDefaultConfigStore, __resetDefaultConfigStore } from '@/lib/config-store';
 import type { ConfigStore } from '@/lib/config-store/types';
@@ -251,7 +251,7 @@ describe('Gemini Native Route Handlers (/v1beta/models/*)', () => {
       body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
     });
     const res = await geminiActionPost(req, {
-      params: Promise.resolve({ modelAction: 'gemini-4-neon:generateContent' }),
+      params: Promise.resolve({ modelAction: ['gemini-4-neon:generateContent'] }),
     });
     expect(res.status).toBe(401);
     const body = await res.json();
@@ -284,7 +284,7 @@ describe('Gemini Native Route Handlers (/v1beta/models/*)', () => {
     });
 
     const res = await geminiActionPost(req, {
-      params: Promise.resolve({ modelAction: 'gemini-4-neon:generateContent' }),
+      params: Promise.resolve({ modelAction: ['gemini-4-neon:generateContent'] }),
     });
 
     expect(res.status).toBe(200);
@@ -334,7 +334,7 @@ describe('Gemini Native Route Handlers (/v1beta/models/*)', () => {
     });
 
     const res = await geminiActionPost(req, {
-      params: Promise.resolve({ modelAction: 'gpt-6-luna:generateContent' }),
+      params: Promise.resolve({ modelAction: ['gpt-6-luna:generateContent'] }),
     });
 
     expect(res.status).toBe(200);
@@ -351,5 +351,51 @@ describe('Gemini Native Route Handlers (/v1beta/models/*)', () => {
     const body = await res.json();
     expect(Array.isArray(body.models)).toBe(true);
     expect(body.models.some((m: { name: string }) => m.name === 'models/gemini-4-neon')).toBe(true);
+  });
+
+  it.each([
+    { segments: ['vendor', 'model:generateContent'], stream: false, expectedModel: 'vendor/model' },
+    { segments: ['slash_relay::vendor', 'nested', 'model:generateContent'], stream: false, expectedModel: 'vendor/nested/model' },
+    { segments: ['slash_relay::vendor/nested/model:generateContent'], stream: false, expectedModel: 'vendor/nested/model' },
+    { segments: ['slash_relay::vendor', 'nested', 'model:streamGenerateContent'], stream: true, expectedModel: 'vendor/nested/model' },
+    { segments: ['slash_relay::vendor/nested/model:streamGenerateContent'], stream: true, expectedModel: 'vendor/nested/model' },
+  ])('relays slash-containing models using catch-all params $segments', async ({ segments, stream, expectedModel }) => {
+    const provider: ProviderConfig = {
+      name: 'slash_relay',
+      displayName: 'Slash model relay',
+      baseUrl: 'https://slash.example.com/v1',
+      modelPrefixes: ['vendor/'],
+      headerFormat: 'openai',
+      envKeyField: 'SLASH_RELAY_KEYS',
+    };
+    setDefaultConfigStore({
+      getProviders: async () => ({ slash_relay: provider }),
+      getProviderKeys: async () => ['sk-slash-upstream-key'],
+      getModelAliases: async () => ({ aliases: {}, hidden: [] }),
+      getPriorityRules: async () => [],
+      getFallbackChain: async () => [],
+      getConfigVersion: async () => 1,
+    });
+    clearProvidersCache();
+    const upstreamFetch = vi.fn<typeof fetch>(async () => stream
+      ? new Response('data: {"choices":[{"index":0,"delta":{"content":"Slash OK"}}]}\n\ndata: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })
+      : Response.json({ choices: [{ index: 0, message: { role: 'assistant', content: 'Slash OK' }, finish_reason: 'stop' }] })
+    );
+    globalThis.fetch = upstreamFetch as typeof fetch;
+    const request = new NextRequest(`https://relay.example.com/v1beta/models/${segments.map(encodeURIComponent).join('/')}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': 'sk-relay-gemini-test-key' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }),
+    });
+    const response = await geminiActionPost(request, { params: Promise.resolve({ modelAction: segments }) });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-relay-provider')).toBe('slash_relay');
+    expect(upstreamFetch).toHaveBeenCalledWith('https://slash.example.com/v1/chat/completions', expect.objectContaining({
+      body: expect.any(String),
+    }));
+    const upstreamBody = JSON.parse(upstreamFetch.mock.calls[0][1]?.body as string);
+    expect(upstreamBody.model).toBe(expectedModel);
+    expect(upstreamBody.stream).toBe(stream);
+    expect(await response.text()).toContain('Slash OK');
   });
 });

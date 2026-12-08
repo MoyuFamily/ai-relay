@@ -75,6 +75,8 @@ export function buildAgentRunPlan(input: BuildRunLaunchInput): RunLaunchPlan {
     args: [...extra],
     env: {
       GEMINI_API_KEY: input.relayKey,
+      // The Gemini SDK adds /v1beta itself, including for cloud launches.
+      GOOGLE_GEMINI_BASE_URL: cleanUrl.replace(/\/v1(?:beta)?$/i, ''),
     },
   };
 }
