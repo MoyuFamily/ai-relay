@@ -8,6 +8,20 @@
 
 （暂无）
 
+## [3.3.1] - 2026-12-08
+
+### Fixed
+
+- 保留 Codex、Claude Code 和 Antigravity 等客户端的 User-Agent，服务商配置的 User-Agent 用于客户端 UA 缺失或命中通用脚本 UA 排除表时的兜底，解决导入中转站时保存的浏览器 UA 覆盖客户端标识的问题。
+- 密钥重试和服务商故障切换继续携带原始客户端 UA 与协议标识头，保持客户端身份一致。
+- `/v1/messages/count_tokens` 复用统一请求头透传规则，保留 Claude Code 客户端和 SDK 标识。
+- Responses 流式请求在模型无需改写时直接转发原始请求体，修正 Chat Completions 专属 `stream_options` 条件对原始请求体转发的影响。
+
+### Tests
+
+- 补充 Codex、Claude Code、Antigravity 的 Web 与本地 CLI 原生协议透传回归，覆盖普通请求、流式响应、模型映射、密钥轮换和服务商切换。
+- 验证上游认证密钥替换、隐私头过滤及其他客户端收到上游限制响应的行为。
+
 ## [3.3.0] - 2026-12-07
 
 ### Added

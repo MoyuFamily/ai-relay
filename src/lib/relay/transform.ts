@@ -90,16 +90,16 @@ const BLOCKED_USER_AGENT_PATTERNS = [
  */
 export function resolveUpstreamUserAgent(
   clientUserAgent: string | undefined,
-  headerFormat: 'openai' | 'anthropic' | 'azure' | 'gemini'
+  headerFormat: 'openai' | 'anthropic' | 'azure' | 'gemini',
+  customUserAgent?: string
 ): string {
-  const ua = clientUserAgent?.trim();
-  if (ua && !isBlockedUserAgent(ua)) return ua;
-  return defaultUserAgent(headerFormat);
+  if (shouldPreserveClientUserAgent(clientUserAgent)) return clientUserAgent.trim();
+  return customUserAgent?.trim() || defaultUserAgent(headerFormat);
 }
 
-function isBlockedUserAgent(ua: string): boolean {
-  const lower = ua.toLowerCase();
-  return BLOCKED_USER_AGENT_PATTERNS.some(p => lower.includes(p));
+export function shouldPreserveClientUserAgent(userAgent: string | undefined): userAgent is string {
+  const ua = userAgent?.trim().toLowerCase();
+  return !!ua && !BLOCKED_USER_AGENT_PATTERNS.some(pattern => ua.includes(pattern));
 }
 
 import { getCachedRuntimeSettingsSync } from '../admin/runtime-settings';
@@ -166,10 +166,11 @@ export function buildHeaders(
     }
   }
 
-  // Priority: custom provider UA > client UA > default SDK UA.
+  // Preserve the caller's identity for upstream client restrictions. Configured
+  // provider UAs are fallbacks for absent or generic scripting-client UAs.
   // RELAY_MANAGED_HEADERS blocks any case-variant of user-agent from the
   // passthrough loop above, so a plain assignment cannot create a duplicate.
-  headers['User-Agent'] = customUserAgent || resolveUpstreamUserAgent(userAgent, headerFormat);
+  headers['User-Agent'] = resolveUpstreamUserAgent(userAgent, headerFormat, customUserAgent);
 
   return headers;
 }

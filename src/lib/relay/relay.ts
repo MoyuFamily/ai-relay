@@ -7,7 +7,7 @@ import type { RelayResult, ProviderConfig, ApiKey } from '../providers/types';
 import { resolveProvider, resolveCandidateProvidersFromData, parsePinnedProviderModel, getUpstreamUrl, getUpstreamResponsesUrl, getUpstreamGeminiUrl, isGeminiNativeProvider, resolveModelAlias, resolveFallbackModel, resolveUpstreamModel, getAllProviders } from '../providers';
 import { selectKey, markCooldown, markKeyStatus, recordKeySuccess, getKeyPool } from './key-pool';
 import { recordFailoverSaved } from './failover-stats';
-import { buildHeaders, transformToAnthropic, transformAnthropicToOpenAI } from './transform';
+import { buildHeaders, shouldPreserveClientUserAgent, transformToAnthropic, transformAnthropicToOpenAI } from './transform';
 import { transformGeminiToOpenAI } from './gemini-transform';
 import { RelayError } from '../errors';
 import { KVUsageStorage } from '../usage/storage/kv-storage';
@@ -164,7 +164,11 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
 }
 
-function getUserAgentCandidates(provider: ProviderConfig): Array<string | undefined> {
+function getUserAgentCandidates(provider: ProviderConfig, clientUserAgent?: string): Array<string | undefined> {
+  // Keep the client's identity consistent with originator and SDK fingerprint
+  // headers on every attempt, including providers imported with a browser UA.
+  if (shouldPreserveClientUserAgent(clientUserAgent)) return [undefined];
+
   const candidates: Array<string | undefined> = [
     provider.userAgent?.trim() || undefined,
     undefined,
@@ -206,7 +210,7 @@ async function fetchUpstreamWithUserAgentCandidates(input: {
   let lastResult: { response: Response; abortUpstream: () => void } | null = null;
   const timeoutMs = getUpstreamTimeoutMs();
 
-  const uaCandidates = getUserAgentCandidates(input.provider);
+  const uaCandidates = getUserAgentCandidates(input.provider, input.clientUserAgent);
 
   for (let idx = 0; idx < uaCandidates.length; idx++) {
     if (input.clientSignal?.aborted) {
@@ -695,7 +699,7 @@ async function tryProviderWithRetries(
     (body as ChatCompletionRequest).stream_options !== null &&
     ((body as ChatCompletionRequest).stream_options as Record<string, unknown>).include_usage === true;
   const injectStreamOptions =
-    apiType !== 'geminiNative' && !!body.stream && !isAnthropic && !isCloudflareSync() && !alreadyIncludesUsage;
+    apiType === 'chat' && !!body.stream && !isAnthropic && !isCloudflareSync() && !alreadyIncludesUsage;
 
   const rawPayload =
     rawBody &&

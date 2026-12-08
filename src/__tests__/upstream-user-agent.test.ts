@@ -102,4 +102,24 @@ describe('buildHeaders User-Agent integration', () => {
     const headers = buildHeaders('openai', 'sk-test', false, 'claude-cli/1.2.3');
     expect(headers['User-Agent']).toBe('claude-cli/1.2.3');
   });
+
+  it.each([
+    'codex_cli_rs/0.146.0 (Mac OS 15.0; arm64)',
+    'codex-tui/0.146.0 (Mac OS 15.0; arm64)',
+    'codex_vscode/0.146.0',
+    'Codex Desktop/0.146.0',
+    'claude-cli/2.1.0 (external, cli)',
+    'custom-agent/1.0',
+  ])('preserves client identity %s over a configured provider UA', (userAgent) => {
+    const headers = buildHeaders('openai', 'sk-test', true, userAgent, 'Mozilla/5.0');
+    expect(headers['User-Agent']).toBe(userAgent);
+  });
+
+  it.each([undefined, '   ', 'curl/8.4.0', 'python-requests/2.32.5'])(
+    'uses the configured provider UA for a missing or generic UA (%s)',
+    (userAgent) => {
+      const headers = buildHeaders('openai', 'sk-test', false, userAgent, 'Mozilla/5.0');
+      expect(headers['User-Agent']).toBe('Mozilla/5.0');
+    }
+  );
 });
