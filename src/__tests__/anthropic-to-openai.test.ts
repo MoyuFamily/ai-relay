@@ -629,10 +629,16 @@ describe('count_tokens endpoint', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const { POST } = await import('../app/v1/messages/count_tokens/route');
-    const res = await POST(countReq({
+    const request = countReq({
       model: 'claude-sonnet',
       messages: [{ role: 'user', content: 'hello there' }]
-    }));
+    });
+    request.headers.set('user-agent', 'claude-cli/2.1.0 (external, cli)');
+    request.headers.set('x-app', 'cli');
+    request.headers.set('x-claude-code-session-id', 'claude-session-test');
+    request.headers.set('x-stainless-package-version', '0.94.0');
+    request.headers.set('cookie', 'private-session=test');
+    const res = await POST(request);
 
     expect(res.status).toBe(200);
     const json = await res.json();
@@ -641,6 +647,13 @@ describe('count_tokens endpoint', () => {
     // Forwarded to the Anthropic count_tokens endpoint
     const url = (fetchMock.mock.calls as any[])[0]?.[0];
     expect(url).toContain('/messages/count_tokens');
+    const headers = new Headers((fetchMock.mock.calls as any[])[0]?.[1]?.headers);
+    expect(headers.get('user-agent')).toBe('claude-cli/2.1.0 (external, cli)');
+    expect(headers.get('x-app')).toBe('cli');
+    expect(headers.get('x-claude-code-session-id')).toBe('claude-session-test');
+    expect(headers.get('x-stainless-package-version')).toBe('0.94.0');
+    expect(headers.get('x-api-key')).toBe('anthropic-upstream-key');
+    expect(headers.get('cookie')).toBeNull();
   });
 
   it('falls back to a local estimate for non-Anthropic upstreams', async () => {

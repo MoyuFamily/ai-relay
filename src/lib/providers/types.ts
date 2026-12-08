@@ -36,7 +36,7 @@ export interface ProviderConfig {
   headerFormat: 'openai' | 'anthropic' | 'azure' | 'gemini';  // Auth header format
   envKeyField: string;             // Env var name for API keys
   envBaseUrlField?: string;        // Env var name for custom base URL
-  userAgent?: string;              // Optional custom User-Agent (overrides default)
+  userAgent?: string;              // Fallback User-Agent for absent or generic client UAs
   models?: ModelInfo[];            // Supported models list
   modelMapping?: Record<string, string>; // User-facing model ID → upstream model ID (for virtual model names)
   fallbackProvider?: string;       // Fallback provider name when this one fails (single, legacy)

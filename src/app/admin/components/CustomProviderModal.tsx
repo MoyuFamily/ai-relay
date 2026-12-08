@@ -1790,7 +1790,7 @@ export default function CustomProviderModal({
 
                     <div>
                       <label htmlFor={userAgentFieldId} style={{ display: 'block', fontSize: '0.8rem', color: '#9ca3af', marginBottom: '0.28rem' }}>
-                        User-Agent {isZh ? '(可选)' : '(Optional)'}
+                        {isZh ? '后备 User-Agent (可选)' : 'Fallback User-Agent (Optional)'}
                       </label>
                       <input
                         id={userAgentFieldId}

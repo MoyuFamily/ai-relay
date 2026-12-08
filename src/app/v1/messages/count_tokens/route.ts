@@ -17,6 +17,7 @@ import { validateAuth } from '@/lib/relay';
 import { resolveProvider, resolveModelAlias, getUpstreamCountTokensUrl, resolveFallbackModel, resolveUpstreamModel } from '@/lib/providers';
 import { selectKey } from '@/lib/relay/key-pool';
 import { buildHeaders } from '@/lib/relay/transform';
+import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
 import type { AnthropicMessagesRequest } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -113,15 +114,11 @@ export async function POST(request: NextRequest) {
 
         const url = getUpstreamCountTokensUrl(provider);
         const userAgent = request.headers.get('user-agent') || undefined;
-        const passthrough: Record<string, string> = {};
-        const beta = request.headers.get('anthropic-beta');
-        if (beta) passthrough['anthropic-beta'] = beta;
-        const version = request.headers.get('anthropic-version');
-        if (version) passthrough['anthropic-version'] = version;
+        const passthrough = collectPassthroughHeaders(request.headers);
 
         const upstream = await fetch(url, {
           method: 'POST',
-          headers: buildHeaders(provider.headerFormat, apiKey.key, false, userAgent, undefined, passthrough),
+          headers: buildHeaders(provider.headerFormat, apiKey.key, false, userAgent, provider.userAgent, passthrough),
           body: JSON.stringify({ ...body, model: resolvedModel }),
         });
 
