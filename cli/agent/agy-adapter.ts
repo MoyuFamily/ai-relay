@@ -4,7 +4,8 @@
 // Safely manages ~/.gemini/antigravity-cli/settings.json:
 //   - modelProvider: "gemini"
 //   - customModelsConfig.customModels:
-//       [{ modelName: "gemini-api://<base_url>/v1beta/models/<model>", label: "<model> (AI Relay)" }]
+//       { "<model>": { modelName: "<model>", apiProvider: "API_PROVIDER_GOOGLE_GEMINI" } }
+// The launcher supplies GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL.
 // Backs up existing settings to ~/.ai-relay/backups/ before any edit.
 
 import type {
@@ -31,6 +32,7 @@ const AI_RELAY_LABEL_SUFFIX = ' (AI Relay)';
 interface AgyCustomModelEntry {
   modelName: string;
   label?: string;
+  [key: string]: unknown;
 }
 
 function getAgySettingsPath(): string {
@@ -56,25 +58,38 @@ function readJsonFileSafe(filePath: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-/**
- * Convert an HTTP(S) relay base URL into Antigravity's `gemini-api://<host>/v1beta`
- * modelName base format.
- */
-export function buildAgyGeminiModelName(relayUrl: string, modelId: string): string {
-  const clean = relayUrl
-    .trim()
-    .replace(/\/+$/, '')
-    .replace(/^https?:\/\//i, '')
-    .replace(/\/v1beta$/i, '')
-    .replace(/\/v1$/i, '');
-  return `gemini-api://${clean}/v1beta/models/${modelId}`;
+function readCustomModels(value: unknown): Record<string, AgyCustomModelEntry> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== 'object') {
+    throw new Error('customModels must be a model map or a legacy model array');
+  }
+  if (!Array.isArray(value)) return value as Record<string, AgyCustomModelEntry>;
+
+  // Older airelay versions wrote arrays. Retain every user entry during migration.
+  const models: Record<string, AgyCustomModelEntry> = {};
+  for (const entry of value as AgyCustomModelEntry[]) {
+    if (!entry || typeof entry.modelName !== 'string') {
+      throw new Error('Legacy customModels entries must contain modelName');
+    }
+    addCustomModel(models, entry);
+  }
+  return models;
+}
+
+function addCustomModel(models: Record<string, AgyCustomModelEntry>, entry: AgyCustomModelEntry): void {
+  // Preserve an existing selector by allocating a separate key for duplicates.
+  let selector = entry.modelName;
+  for (let suffix = 1; Object.hasOwn(models, selector); suffix++) {
+    selector = `${entry.modelName} (${suffix})`;
+  }
+  Object.defineProperty(models, selector, { value: entry, enumerable: true, configurable: true, writable: true });
 }
 
 function isAiRelayEntry(entry: AgyCustomModelEntry): boolean {
   return Boolean(
     entry &&
       typeof entry.modelName === 'string' &&
-      (entry.label?.endsWith(AI_RELAY_LABEL_SUFFIX) ||
+      ((typeof entry.label === 'string' && entry.label.endsWith(AI_RELAY_LABEL_SUFFIX)) ||
         entry.modelName.includes('127.0.0.1:3147/v1beta/models/'))
   );
 }
@@ -94,11 +109,14 @@ export class AgyAdapter implements AgentAdapter {
 
   async install(options: InstallOptions): Promise<InstallResult> {
     const configPath = getAgySettingsPath();
-    const models = options.models && options.models.length > 0 ? options.models : DEFAULT_AGY_MODELS;
 
-    let settings: Record<string, unknown> = {};
+    let settings: Record<string, unknown>;
+    let existingCustomCfg: Record<string, unknown>;
+    let existingModels: Record<string, AgyCustomModelEntry>;
     try {
       settings = readJsonFileSafe(configPath);
+      existingCustomCfg = (settings.customModelsConfig || {}) as Record<string, unknown>;
+      existingModels = readCustomModels(existingCustomCfg.customModels);
     } catch (err) {
       return {
         success: false,
@@ -106,27 +124,30 @@ export class AgyAdapter implements AgentAdapter {
       };
     }
 
-    const existingCustomCfg =
-      settings.customModelsConfig && typeof settings.customModelsConfig === 'object'
-        ? (settings.customModelsConfig as Record<string, unknown>)
-        : {};
-    const existingList = Array.isArray(existingCustomCfg.customModels)
-      ? (existingCustomCfg.customModels as AgyCustomModelEntry[])
-      : [];
-
-    // Keep user's non-AI-Relay custom models, replace previous AI Relay entries cleanly
-    const preserved = existingList.filter((item) => !isAiRelayEntry(item));
-    const relayEntries: AgyCustomModelEntry[] = models.map((modelId) => ({
-      modelName: buildAgyGeminiModelName(options.localRelayUrl, modelId),
-      label: `${modelId}${AI_RELAY_LABEL_SUFFIX}`,
-    }));
+    const previousModels = Object.values(existingModels)
+      .filter(isAiRelayEntry)
+      .map((entry) => entry.modelName.replace(/^gemini-api:\/\/.*?\/v1beta\/models\//, ''));
+    const models = options.models?.length
+      ? options.models
+      : previousModels.length > 0 ? previousModels : DEFAULT_AGY_MODELS;
+    const customModels = Object.fromEntries(
+      Object.entries(existingModels).filter(([, entry]) => !isAiRelayEntry(entry))
+    );
+    const registeredModels = [...new Set(models)];
+    for (const modelId of registeredModels) {
+      addCustomModel(customModels, {
+        modelName: modelId,
+        label: `${modelId}${AI_RELAY_LABEL_SUFFIX}`,
+        apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+      });
+    }
 
     const nextSettings: Record<string, unknown> = {
       ...settings,
       modelProvider: 'gemini',
       customModelsConfig: {
         ...existingCustomCfg,
-        customModels: [...preserved, ...relayEntries],
+        customModels,
       },
     };
 
@@ -153,9 +174,11 @@ export class AgyAdapter implements AgentAdapter {
       configPath,
       message:
         `✅ Configured Antigravity CLI (agy) in ${configPath}\n` +
-        `   modelProvider = "gemini" (${relayEntries.length} AI Relay models registered)\n` +
+        `   modelProvider = "gemini" (${registeredModels.length} AI Relay models registered)\n` +
         (backupPath ? `   Backup: ${backupPath}\n` : '') +
-        `   Launch with: airelay run agy  (or export GEMINI_API_KEY="${options.relayKey}" && agy)`,
+        '   Local gateway launch: airelay run agy\n' +
+        `   Direct endpoint launch: airelay run agy --cloud ${JSON.stringify(options.localRelayUrl)}\n` +
+        '   Supply the relay key through RELAY_API_KEY or --key.',
     };
   }
 
@@ -187,15 +210,20 @@ export class AgyAdapter implements AgentAdapter {
         });
 
         const customCfg = (settings.customModelsConfig || {}) as Record<string, unknown>;
-        const list = Array.isArray(customCfg.customModels) ? (customCfg.customModels as AgyCustomModelEntry[]) : [];
-        const relayModels = list.filter(isAiRelayEntry);
+        const legacy = Array.isArray(customCfg.customModels);
+        const relayModels = Object.values(readCustomModels(customCfg.customModels)).filter(isAiRelayEntry);
+        const compatible = !legacy && relayModels.every(
+          (entry) => entry.apiProvider === 'API_PROVIDER_GOOGLE_GEMINI' && !entry.modelName.startsWith('gemini-api://')
+        );
         checks.push({
           name: 'AI Relay customModels entries',
-          status: relayModels.length > 0 ? 'pass' : 'warn',
+          status: compatible && relayModels.length > 0 ? 'pass' : 'warn',
           message:
-            relayModels.length > 0
-              ? `Found ${relayModels.length} AI Relay model(s) in customModelsConfig`
-              : 'No AI Relay models configured; run "airelay agent:install agy"',
+            !compatible
+              ? 'Legacy agy configuration detected. Run "airelay agent:install agy" to migrate'
+              : relayModels.length > 0
+                ? `Found ${relayModels.length} AI Relay model(s) in customModelsConfig`
+                : 'No AI Relay models configured; run "airelay agent:install agy"',
         });
       } catch (err) {
         checks.push({
@@ -212,6 +240,13 @@ export class AgyAdapter implements AgentAdapter {
       message: process.env.GEMINI_API_KEY
         ? 'GEMINI_API_KEY is set in current shell'
         : 'Not set in shell (launch via "airelay run agy" to inject automatically)',
+    });
+    checks.push({
+      name: 'GOOGLE_GEMINI_BASE_URL environment variable',
+      status: process.env.GOOGLE_GEMINI_BASE_URL ? 'pass' : 'warn',
+      message: process.env.GOOGLE_GEMINI_BASE_URL
+        ? 'GOOGLE_GEMINI_BASE_URL is set in current shell'
+        : 'Launch via "airelay run agy" to inject the relay root URL automatically',
     });
 
     try {
@@ -248,17 +283,17 @@ export class AgyAdapter implements AgentAdapter {
       settings.customModelsConfig && typeof settings.customModelsConfig === 'object'
         ? { ...(settings.customModelsConfig as Record<string, unknown>) }
         : null;
-    const list = Array.isArray(customCfg?.customModels) ? (customCfg!.customModels as AgyCustomModelEntry[]) : [];
-    const remaining = list.filter((item) => !isAiRelayEntry(item));
+    const entries = Object.entries(readCustomModels(customCfg?.customModels));
+    const remaining = entries.filter(([, entry]) => !isAiRelayEntry(entry));
 
-    if (remaining.length === list.length && settings.modelProvider !== 'gemini') {
+    if (remaining.length === entries.length) {
       return { success: false, message: 'No AI Relay configuration found in ~/.gemini/antigravity-cli/settings.json' };
     }
 
     const nextSettings: Record<string, unknown> = { ...settings };
     if (customCfg) {
       if (remaining.length > 0) {
-        nextSettings.customModelsConfig = { ...customCfg, customModels: remaining };
+        nextSettings.customModelsConfig = { ...customCfg, customModels: Object.fromEntries(remaining) };
       } else {
         delete customCfg.customModels;
         if (Object.keys(customCfg).length > 0) {

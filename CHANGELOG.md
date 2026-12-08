@@ -8,6 +8,20 @@
 
 （暂无）
 
+## [3.3.2] - 2026-12-08
+
+### Fixed
+
+- Antigravity CLI 配置改用模型映射表，注册原始模型 ID 和 Gemini API provider，兼容 agy 1.5.25。
+- `airelay run agy` 注入 `GOOGLE_GEMINI_BASE_URL` 根地址，支持本地与云端启动，并规范化地址末尾的 `/v1` 和 `/v1beta`。
+- 重新安装 agy 配置时自动迁移旧数组与 AI Relay URL 模型项，沿用已有 AI Relay 模型，保留用户模型与同名选择项，支持体检和卸载。
+- Gemini Web 路由改为多段路径匹配，修复含 `/` 模型 ID 的 404，支持供应商固定路由、URL 编码及流式请求。
+
+### Tests
+
+- 补充 agy 配置迁移、同名模型、重复安装、卸载与启动环境变量回归测试。
+- 补充 Gemini 多段模型路径回归，并以生产构建验证 12 种 HTTP 请求组合和实际 agy 经网关调用。
+
 ## [3.3.1] - 2026-12-08
 
 ### Fixed

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST as responsesPOST } from '@/app/v1/responses/route';
 import { POST as messagesPOST } from '@/app/v1/messages/route';
-import { POST as geminiPOST } from '@/app/v1beta/models/[modelAction]/route';
+import { POST as geminiPOST } from '@/app/v1beta/models/[...modelAction]/route';
 import { buildImportedProviderConfig } from '@/app/admin/provider-import';
 import { __adminConfigCacheForTests, createMemoryMockKV, saveCustomProvider, setManagedKeys } from '@/lib/admin/admin-config';
 import { __resetRuntimeSettingsCacheForTests } from '@/lib/admin/runtime-settings';
@@ -316,7 +316,7 @@ describe('Client-restricted upstream compatibility', () => {
       await setManagedKeys(provider.name, [UPSTREAM_KEY]);
       response = isClaude
         ? await messagesPOST(request)
-        : await geminiPOST(request, { params: Promise.resolve({ modelAction: action }) });
+        : await geminiPOST(request, { params: Promise.resolve({ modelAction: [action] }) });
     }
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(responseText);

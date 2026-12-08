@@ -1,5 +1,5 @@
 // ============================================================
-// AI API Relay — /v1beta/models/[modelAction] Route Handler
+// AI API Relay — /v1beta/models/[...modelAction] Route Handler
 // ============================================================
 // Native Google Gemini API protocol support for Antigravity CLI (`agy`),
 // Gemini CLI, and Google GenAI SDKs:
@@ -160,7 +160,7 @@ function wrapGeminiNativeStreamWithUsageTracking(
   });
 }
 
-type Params = Promise<{ modelAction: string }>;
+type Params = Promise<{ modelAction: string[] }>;
 
 export async function POST(request: NextRequest, context: { params: Params }) {
   const startTime = Date.now();
@@ -175,11 +175,11 @@ export async function POST(request: NextRequest, context: { params: Params }) {
   }
 
   const { modelAction } = await context.params;
-  const parsedAction = parseGeminiModelAction(modelAction);
+  const parsedAction = parseGeminiModelAction(modelAction.join('/'));
   if (!parsedAction) {
     return geminiError(
       400,
-      `Unsupported Gemini model action: ${modelAction}. Expected {model}:generateContent or {model}:streamGenerateContent.`
+      `Unsupported Gemini model action: ${modelAction.join('/')}. Expected {model}:generateContent or {model}:streamGenerateContent.`
     );
   }
 

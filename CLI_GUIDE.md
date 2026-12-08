@@ -230,6 +230,10 @@ airelay agent:doctor agy
 airelay agent:uninstall <cc | codex | agy>
 ```
 
+agy 的模型配置使用 `customModelsConfig.customModels` 映射表，`modelName` 保存原始模型 ID，并指定 `apiProvider: "API_PROVIDER_GOOGLE_GEMINI"`。升级后重新运行 `airelay agent:install agy` 可迁移旧数组配置，并沿用此前注册的 AI Relay 模型。`--models` 可指定新的模型列表，已有用户模型会保留。
+
+通过 `airelay run agy` 启动时会自动注入 `GEMINI_API_KEY` 和 `GOOGLE_GEMINI_BASE_URL`。直连云端时使用 `airelay run agy --cloud https://your-relay.example.com --key YOUR_ACCESS_KEY`。手动启动 agy 时需设置这两个环境变量，根地址例如 `https://your-relay.example.com`，SDK 会追加 `/v1beta`。模型 ID 支持 `供应商::模型` 和含 `/` 的名称。
+
 ### 方式 C：多中转日常运维（快速添站 / 测速 / 查余额 / 开机自启）
 
 ```bash
