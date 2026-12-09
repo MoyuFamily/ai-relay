@@ -18,6 +18,15 @@ npm install -g @moyutech/airelay
 airelay --help
 ```
 
+### 方式 A2：通过 Homebrew 安装（macOS / Linux）
+
+```bash
+brew install moyufamily/tap/airelay
+airelay --help
+```
+
+公式仓库：[MoyuFamily/homebrew-tap](https://github.com/MoyuFamily/homebrew-tap)（自动同步最新 npm 版本）。
+
 ### 方式 B：从源码安装
 
 ```bash

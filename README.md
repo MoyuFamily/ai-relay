@@ -89,6 +89,9 @@ Deploy https://github.com/MoyuFamily/ai-relay on this server using Docker per do
 ```bash
 # Install globally & start background daemon
 npm install -g @moyutech/airelay
+# Or install via Homebrew (macOS / Linux):
+brew install moyufamily/tap/airelay
+
 airelay init && airelay start -d   # or: airelay add (paste URL + sk- keys)
 
 # Zero-pollution launch (never modifies ~/.zshrc):
@@ -103,6 +106,11 @@ npx @moyutech/airelay connect https://your-relay.example.com --code AR-XXXX-XXXX
 See [CLI_GUIDE.md](CLI_GUIDE.md) for daemon management (`service install`, `logs -f`, `test`, `balance`) and persistent agent adapters (`agent:install cc | codex | agy`).
 
 **🤖 Or let your AI Agent set it up**:
+
+```bash
+# Install the official AI Relay Agent Skill (Claude Code / Codex / Cursor / Antigravity):
+npx skills add MoyuFamily/ai-relay-skill
+```
 
 ```text
 Clone https://github.com/MoyuFamily/ai-relay, install and start the local airelay gateway following CLI_GUIDE.md and docs/AGENT-OPS.md, and verify Claude Code / Codex integration with agent:doctor.
