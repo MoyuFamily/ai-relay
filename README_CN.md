@@ -89,6 +89,9 @@ docker run -d --name ai-relay --restart unless-stopped \
 ```bash
 # 全局安装并后台启动本地网关
 npm install -g @moyutech/airelay
+# 或使用 Homebrew 安装（macOS / Linux）：
+brew install moyufamily/tap/airelay
+
 airelay init && airelay start -d   # 或 airelay add 直接粘贴中转站地址+Key
 
 # 零污染一键拉起本地编程工具（不改 ~/.zshrc）：
@@ -103,6 +106,11 @@ npx @moyutech/airelay connect https://你的实例地址 --code AR-XXXX-XXXX
 完整后台守护（`service install`、`logs -f`）、批量测速（`test`）、余额查询（`balance`）与持久化配置（`agent:install cc | codex | agy`）见 [CLI_GUIDE.md](CLI_GUIDE.md)。
 
 **🤖 或直接交给 AI Agent 配置**：
+
+```bash
+# 安装官方 AI Relay Agent Skill（适配 Claude Code / Codex / Cursor / Antigravity）：
+npx skills add MoyuFamily/ai-relay-skill
+```
 
 ```text
 克隆 https://github.com/MoyuFamily/ai-relay，按 CLI_GUIDE.md 和 docs/AGENT-OPS.md 在我本机安装并启动 airelay 本地网关，并用 agent:doctor 检查 Claude Code / Codex 接入状态。
