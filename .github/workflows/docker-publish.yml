@@ -162,3 +162,61 @@ jobs:
           set -euo pipefail
           first_tag="$(printf '%s\n' "$META_TAGS" | head -n 1)"
           docker buildx imagetools inspect "$first_tag"
+
+      - name: Check optional Docker Hub credentials
+        id: dockerhub_check
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Docker Hub sync (DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not configured)"
+          fi
+
+      - name: Log in to Docker Hub
+        if: steps.dockerhub_check.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Docker Hub metadata
+        id: dockerhub_meta
+        if: steps.dockerhub_check.outputs.enabled == 'true'
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.DOCKERHUB_USERNAME }}/ai-relay
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Mirror multi-arch manifest to Docker Hub
+        if: steps.dockerhub_check.outputs.enabled == 'true'
+        env:
+          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
+          DOCKERHUB_TAGS: ${{ steps.dockerhub_meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          source_tag="$(printf '%s\n' "$GHCR_TAGS" | head -n 1)"
+          args=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              args+=(-t "$tag")
+            fi
+          done <<< "$DOCKERHUB_TAGS"
+          docker buildx imagetools create "${args[@]}" "$source_tag"
+
+      - name: Sync README to Docker Hub description
+        if: steps.dockerhub_check.outputs.enabled == 'true' && github.ref == 'refs/heads/main'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ secrets.DOCKERHUB_USERNAME }}/ai-relay
+          short-description: Personal multi-relay AI API gateway for Claude Code, Codex & Gemini Native
+          readme-filepath: ./README.md
