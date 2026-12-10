@@ -4,7 +4,7 @@
 
 **轻量、开箱即用的个人 AI API 网关 — 一个端点，统一路由所有大模型**
 
-[![Version](https://img.shields.io/badge/Version-3.3.0-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.4.0-green.svg)](CHANGELOG.md)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-10b981)](https://airelay.moyuday.com/demo)
 [![npm CLI](https://img.shields.io/npm/v/%40moyutech%2Fairelay?label=npm%20CLI&color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -84,15 +84,17 @@ docker run -d --name ai-relay --restart unless-stopped \
 </details>
 
 <details>
-<summary><strong>💻 本地 CLI（<code>airelay</code> · 本机直连 Claude Code / Codex / Antigravity）</strong></summary>
+<summary><strong>💻 本地 CLI（<code>airelay</code> · 内置完整 Web 管理后台 + 本机直连 cc / codex / agy）</strong></summary>
 
 ```bash
-# 全局安装并后台启动本地网关
+# 零配置最快体验：一行启动本地网关并自动打开内置 Web 管理后台（/admin）
+npx @moyutech/airelay ui
+
+# 或全局安装（npm / Homebrew）：
 npm install -g @moyutech/airelay
-# 或使用 Homebrew 安装（macOS / Linux）：
 brew install moyufamily/tap/airelay
 
-airelay init && airelay start -d   # 或 airelay add 直接粘贴中转站地址+Key
+airelay ui                         # 自动打开 http://127.0.0.1:3147/admin（也支持 airelay init）
 
 # 零污染一键拉起本地编程工具（不改 ~/.zshrc）：
 airelay run cc                     # Claude Code (/v1/messages)

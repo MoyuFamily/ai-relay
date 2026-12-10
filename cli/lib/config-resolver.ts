@@ -20,6 +20,7 @@ import {
 } from './config-source';
 import type { LocalProfile } from '../local/profile';
 import { getProfileDir } from '../local/profile';
+import { getLocalKvFilePath, LocalFileKVConfigSource } from '../local/storage-bridge';
 import { PROVIDERS } from '../../src/lib/providers/registry';
 
 export interface ResolveConfigOptions {
@@ -87,6 +88,12 @@ export function resolveConfigSource(options: ResolveConfigOptions): ConfigSource
   const inlineConfig = buildInlineConfigFromEnv(env);
   if (inlineConfig) {
     return new InlineConfigSource(inlineConfig);
+  }
+
+  // 5.5. Local WebUI FileKV store (~/.ai-relay/data/kv-store.json)
+  const kvPath = getLocalKvFilePath();
+  if (fs.existsSync(kvPath)) {
+    return new LocalFileKVConfigSource(kvPath);
   }
 
   // 6. No config source found

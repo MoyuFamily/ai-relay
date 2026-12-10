@@ -43,8 +43,8 @@ program
     'after',
     `
 Quick Start:
-  1. Setup providers / relays:   airelay init   (or: airelay add)
-  2. Start background daemon:    airelay start -d
+  1. Launch built-in Web UI:     airelay ui     (starts local gateway + opens /admin)
+  2. Or terminal setup wizard:   airelay init   (or: airelay add)
   3. Zero-pollution launch:      airelay run cc | codex | agy
   4. Or install permanently:     airelay agent:install cc | codex | agy
 
@@ -137,13 +137,27 @@ program
 
 // Primary lifecycle commands (short aliases + backwards-compatible local:* commands)
 program
+  .command('ui')
+  .alias('dashboard')
+  .description('Start local AI Relay gateway (if needed) and open the built-in Web Admin Console (/admin)')
+  .option('-c, --config <source>', 'Config source (URL or file path)')
+  .option('-p, --port <port>', 'Listen port (default: 3147)')
+  .option('--host <host>', 'Listen host (default: 127.0.0.1)')
+  .option('--no-open', 'Start gateway and print Web UI URL without opening browser')
+  .action(async (options: { config?: string; port?: string; host?: string; open?: boolean }) => {
+    const { uiCommand } = await import('./local/commands.js');
+    await uiCommand(options);
+  });
+
+program
   .command('start')
-  .description('Start local AI Relay gateway (use -d for background daemon)')
+  .description('Start local AI Relay gateway + built-in Web UI (use -d for background daemon)')
   .option('-d, --daemon', 'Run in background daemon mode')
   .option('-c, --config <source>', 'Config source (URL or file path)')
   .option('-p, --port <port>', 'Listen port (default: 3147)')
   .option('--host <host>', 'Listen host (default: 127.0.0.1)')
-  .action(async (options: { daemon?: boolean; config?: string; port?: string; host?: string }) => {
+  .option('--open', 'Automatically open the built-in Web Admin Console in your browser')
+  .action(async (options: { daemon?: boolean; config?: string; port?: string; host?: string; open?: boolean }) => {
     if (options.daemon) {
       const { startDaemon } = await import('./local/daemon.js');
       await startDaemon(options);
@@ -243,7 +257,8 @@ program
   .option('-c, --config <source>', 'Config source (URL or file path)')
   .option('-p, --port <port>', 'Listen port (default: 3147)')
   .option('--host <host>', 'Listen host (default: 127.0.0.1)')
-  .action(async (options: { daemon?: boolean; config?: string; port?: string; host?: string }) => {
+  .option('--open', 'Automatically open the built-in Web Admin Console in your browser')
+  .action(async (options: { daemon?: boolean; config?: string; port?: string; host?: string; open?: boolean }) => {
     if (options.daemon) {
       const { startDaemon } = await import('./local/daemon.js');
       await startDaemon(options);
@@ -275,7 +290,10 @@ program
       process.exit(1);
     }
 
-    const { loadOrCreateProfile } = await import('./local/profile.js');
+    const [{ loadOrCreateProfile }, { getLocalBootstrappedKeySync }] = await Promise.all([
+      import('./local/profile.js'),
+      import('./local/storage-bridge.js'),
+    ]);
     const profile = await loadOrCreateProfile();
     const localRelayUrl = options.cloud
       ? options.cloud.replace(/\/+$/, '')
@@ -284,6 +302,7 @@ program
       options.key?.trim() ||
       process.env.RELAY_API_KEY?.split(',')[0]?.trim() ||
       profile.deviceToken ||
+      (!options.cloud ? getLocalBootstrappedKeySync() : null) ||
       'local-relay';
     const models = options.models
       ? options.models.split(',').map((m) => m.trim()).filter(Boolean)

@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildCliWebUi } from './build-cli-web.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,12 +91,13 @@ const result = spawnSync(
     `--define:__AIRELAY_VERSION__=${JSON.stringify(pkgVersion)}`,
     '--banner:js=import { createRequire as __airelayCreateRequire } from "node:module"; const require = __airelayCreateRequire(import.meta.url);',
     '--external:@opennextjs/cloudflare',
-    '--external:next/*',
-    '--external:@vercel/kv',
-    '--external:drizzle-orm',
-    '--external:drizzle-orm/*',
-    '--external:postgres',
     `--alias:@=${path.join(rootDir, 'src')}`,
+    `--alias:next/server=${path.join(rootDir, 'cli', 'shims', 'next-server.ts')}`,
+    `--alias:drizzle-orm=${path.join(rootDir, 'cli', 'shims', 'optional-server-deps.ts')}`,
+    `--alias:drizzle-orm/pg-core=${path.join(rootDir, 'cli', 'shims', 'optional-server-deps.ts')}`,
+    `--alias:drizzle-orm/postgres-js=${path.join(rootDir, 'cli', 'shims', 'optional-server-deps.ts')}`,
+    `--alias:postgres=${path.join(rootDir, 'cli', 'shims', 'optional-server-deps.ts')}`,
+    `--alias:@vercel/kv=${path.join(rootDir, 'cli', 'shims', 'optional-server-deps.ts')}`,
     `--outdir=${distDir}`,
     '--out-extension:.js=.mjs',
   ],
@@ -109,6 +111,9 @@ if (result.error || (result.status ?? 0) !== 0) {
   console.error(`Failed to bundle standalone CLI: ${result.error?.message || `exit ${result.status}`}`);
   process.exit(result.status ?? 1);
 }
+
+// Build embedded WebUI SPA into dist-npm/web/
+buildCliWebUi(path.join(outRoot, 'web'));
 
 // Write lightweight executable launcher
 const binPath = path.join(binDir, 'airelay.mjs');
@@ -133,7 +138,7 @@ const cliPkg = {
     access: 'public',
     registry: 'https://registry.npmjs.org',
   },
-  files: ['bin', 'dist', 'README.md', 'LICENSE'],
+  files: ['bin', 'dist', 'web', 'README.md', 'LICENSE'],
   engines: {
     node: '>=18',
   },
@@ -213,7 +218,8 @@ const npmReadme = `<div align="center">
 
 ## ✨ Why \`@moyutech/airelay\`?
 
-- **⚡ Zero Dependencies & Background Daemon** — Pre-bundled ESM (~120 KB); run in background (\`airelay start -d\`) or install as macOS \`launchd\` / Linux \`systemd\` login service (\`airelay service install\`).
+- **🖥️ Built-in Web Admin Console (Zero Docker / Cloud Required)** — Run \`npx @moyutech/airelay ui\` to launch the full visual Admin Console at \`http://127.0.0.1:3147/admin\` (manage providers, keys, Tier routing, live request logs, usage trends, balance probes) backed by local persistent disk storage (\`~/.ai-relay/data/kv-store.json\`).
+- **⚡ Zero Dependencies & Background Daemon** — Self-contained ESM package; run in background (\`airelay start -d\`) or install as macOS \`launchd\` / Linux \`systemd\` login service (\`airelay service install\`).
 - **🎯 First-Class \`cc\`, \`codex\` & \`agy\` Support** — Zero-pollution \`airelay run <cc|codex|agy>\` (never pollutes \`~/.zshrc\`) or persistent \`airelay agent:install <cc|codex|agy>\` with automatic backups.
 - **🔀 Tri-Protocol Engine (OpenAI + Claude + Gemini Native)** — Full \`/v1/chat/completions\`, \`/v1/responses\`, \`/v1/messages\`, and \`/v1beta/models/{model}:streamGenerateContent\` cross-protocol translation.
 - **🛡️ Multi-Relay Aggregation, Tier Routing & Smart Triage** — Pool multiple third-party relays (NewAPI / OneAPI / OpenRouter / official) with Tier 1→2→3 priority, \`429\` exponential cooldown, \`402\`/\`401\` auto-quarantine, unified \`airelay balance\`, and \`airelay test\` TTFT benchmarks.
@@ -224,20 +230,23 @@ const npmReadme = `<div align="center">
 ## 🚀 Quick Start
 
 \`\`\`bash
-# Option 1: Install globally & start background daemon
+# Option 1 (Fastest): Zero-config launch with built-in Web Admin Console
+npx @moyutech/airelay ui
+# -> Starts local gateway at http://127.0.0.1:3147 and opens /admin in your browser
+
+# Option 2: Install globally & use CLI + zero-pollution agent launcher
 npm install -g @moyutech/airelay
-airelay init           # or: airelay add (paste URL + sk- keys / Cherry Studio link)
-airelay start -d
+airelay ui             # or: airelay init && airelay start -d
 
 # Zero-pollution launch for Claude Code, Codex, or Antigravity CLI:
 airelay run cc
 airelay run codex
 airelay run agy
 
-# Option 2: One-line pair with your deployed AI Relay Admin console
+# Option 3: One-line pair with your deployed Cloudflare / Vercel / Docker console
 npx @moyutech/airelay connect https://your-relay.example.com --code AR-XXXX-XXXX
 
-# Option 3: Zero-config start using inline environment variables
+# Option 4: Inline environment variables (no files needed)
 OPENAI_KEYS="sk-key-1,sk-key-2" CLAUDE_KEYS="sk-ant-key-1" npx @moyutech/airelay start -d
 \`\`\`
 
@@ -247,8 +256,9 @@ OPENAI_KEYS="sk-key-1,sk-key-2" CLAUDE_KEYS="sk-ant-key-1" npx @moyutech/airelay
 
 | Command | Description |
 | :--- | :--- |
+| \`airelay ui\` (alias \`dashboard\`) | Start local gateway (if needed) and open the built-in Web Admin Console (\`/admin\`) |
 | \`airelay init\` / \`airelay add\` | Interactive setup or smart paste third-party relays (free text / Cherry Studio / NewAPI JSON) |
-| \`airelay start [-d]\` / \`stop\` / \`restart\` | Manage local HTTP gateway (\`/v1\`, \`/v1/messages\`, \`/v1beta\`) in foreground or daemon mode |
+| \`airelay start [-d] [--open]\` / \`stop\` / \`restart\` | Manage local HTTP gateway + built-in Web UI (\`/admin\`, \`/v1\`, \`/v1/messages\`, \`/v1beta\`) |
 | \`airelay logs [-f]\` / \`status\` | Stream live routing/failover traffic logs or check daemon PID & active config |
 | \`airelay service <install \\| uninstall>\` | Register auto-start on boot (macOS \`launchd\` / Linux \`systemd --user\`) |
 | \`airelay run <cc \\| codex \\| agy>\` | Zero-pollution launch with scoped env vars (auto-starts daemon if needed) |
