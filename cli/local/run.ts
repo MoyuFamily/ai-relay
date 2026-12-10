@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getHomeDir, loadOrCreateProfile } from './profile';
 import { isLocalRelayHealthy, startDaemon } from './daemon';
+import { getLocalBootstrappedKeySync } from './storage-bridge';
 
 export type RunnableAgent = 'cc' | 'codex' | 'agy';
 
@@ -114,6 +115,7 @@ export async function runAgentCommand(agentInput: string, options: RunAgentOptio
     options.key?.trim() ||
     process.env.RELAY_API_KEY?.split(',')[0]?.trim() ||
     profile.deviceToken ||
+    getLocalBootstrappedKeySync() ||
     'local-relay';
 
   let hasCodexProvider = false;

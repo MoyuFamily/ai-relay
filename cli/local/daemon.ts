@@ -6,11 +6,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ensureDirectories, getHomeDir, getProfileDir, loadOrCreateProfile } from './profile';
+import { isWebUiAvailable, openBrowser } from './web-ui';
 
 export interface DaemonStartOptions {
   config?: string;
   port?: string;
   host?: string;
+  open?: boolean;
 }
 
 export function getPidFilePath(): string {
@@ -62,12 +64,22 @@ export async function startDaemon(options: DaemonStartOptions = {}): Promise<{ p
   const existingPid = readRunningPid();
   if (existingPid && (await isLocalRelayHealthy(host, port))) {
     console.log(`✅ AI Relay daemon is already running (PID ${existingPid}) at http://${host}:${port}`);
+    if (isWebUiAvailable()) {
+      const webUiUrl = `http://${host}:${port}/admin`;
+      console.log(`   Web UI:   ${webUiUrl}`);
+      if (options.open) openBrowser(webUiUrl);
+    }
     return { pid: existingPid, host, port, alreadyRunning: true };
   }
 
   // Also check if another foreground instance is already serving on this port
   if (await isLocalRelayHealthy(host, port)) {
     console.log(`✅ AI Relay is already listening at http://${host}:${port}`);
+    if (isWebUiAvailable()) {
+      const webUiUrl = `http://${host}:${port}/admin`;
+      console.log(`   Web UI:   ${webUiUrl}`);
+      if (options.open) openBrowser(webUiUrl);
+    }
     return { pid: existingPid ?? 0, host, port, alreadyRunning: true };
   }
 
@@ -105,12 +117,19 @@ export async function startDaemon(options: DaemonStartOptions = {}): Promise<{ p
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     if (await isLocalRelayHealthy(host, port, 500)) {
+      const webUiUrl = `http://${host}:${port}/admin`;
       console.log(`🚀 AI Relay daemon started (PID ${pid})`);
+      if (isWebUiAvailable()) {
+        console.log(`   Web UI:   ${webUiUrl}`);
+      }
       console.log(`   Endpoint: http://${host}:${port}`);
       console.log(`   OpenAI:   http://${host}:${port}/v1`);
       console.log(`   Claude:   http://${host}:${port}`);
       console.log(`   Gemini:   http://${host}:${port}/v1beta`);
       console.log(`   Logs:     ${logPath}  (tail with: airelay logs -f)\n`);
+      if (options.open && isWebUiAvailable()) {
+        openBrowser(webUiUrl);
+      }
       return { pid, host, port };
     }
     try {

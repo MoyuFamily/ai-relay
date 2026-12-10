@@ -1,6 +1,6 @@
 # AI Relay CLI (`airelay`) 使用指南
 
-`airelay` 是 AI Relay 的本机轻量运行时工具。它默认在本机启动 `http://127.0.0.1:3147`，完整开放 OpenAI（`/v1`）、Claude（`/v1/messages`）与 Gemini Native（`/v1beta`）三大协议入口，让 **Claude Code (`cc`)**、**Codex**、**Antigravity (`agy`)** 与 Cursor 等本地工具零延迟直连你聚合的多个中转站。
+`airelay` 是 AI Relay 的本机轻量运行时工具（内置完整可视化 Web 管理后台 `/admin`，零 Docker / 零云端依赖）。它默认在本机启动 `http://127.0.0.1:3147`，完整开放管理后台（`/admin`）以及 OpenAI（`/v1`）、Claude（`/v1/messages`）与 Gemini Native（`/v1beta`）三大协议入口，让 **Claude Code (`cc`)**、**Codex**、**Antigravity (`agy`)** 与 Cursor 等本地工具零延迟直连你聚合的多个中转站。
 
 ---
 
@@ -9,13 +9,12 @@
 ### 方式 A：通过 npm / npx 零 clone 运行（推荐）
 
 ```bash
-# 免安装直接运行
-npx @moyutech/airelay init
-npx @moyutech/airelay local:start
+# 免安装直接启动本地网关并打开内置 Web 管理后台（http://127.0.0.1:3147/admin）
+npx @moyutech/airelay ui
 
 # 或全局安装（提供 airelay 命令）
 npm install -g @moyutech/airelay
-airelay --help
+airelay ui
 ```
 
 ### 方式 A2：通过 Homebrew 安装（macOS / Linux）
@@ -50,9 +49,10 @@ airelay --help
 
 | 命令 | 说明 |
 |------|------|
+| `airelay ui`（别名 `dashboard`） | 启动本机网关（若未运行）并在浏览器自动打开内置可视化 Web 管理后台（`/admin`） |
 | `airelay init` | 交互式初始化向导，优先引导添加第三方中转站或官方 Key，生成 `~/.ai-relay/relay-config.json` |
 | `airelay add [--paste <text>]` | 快速新增第三方中转站（支持粘贴 Cherry Studio 链接、NewAPI JSON 或群公告纯文本自动提取 URL 与多个 `sk-` Key） |
-| `airelay start [-d]` / `stop` / `restart` | 启动（`-d` 后台守护）、停止或重启本机网关（默认监听 `127.0.0.1:3147`） |
+| `airelay start [-d] [--open]` / `stop` / `restart` | 启动（`-d` 后台守护，`--open` 打开 `/admin`）、停止或重启本机网关（默认监听 `127.0.0.1:3147`） |
 | `airelay logs [-f]` / `status` | 实时查看带颜色的单行路由/故障转移日志，或查看后台 PID 与配置状态 |
 | `airelay service <install \| uninstall>` | 一键注册/卸载开机自启服务（macOS `launchd` / Linux `systemd --user`） |
 | `airelay run <cc \| codex \| agy>` | **零污染一键启动**（自动拉起后台网关 + 注入作用域环境变量，绝不污染 `~/.zshrc`） |

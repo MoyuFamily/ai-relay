@@ -4,7 +4,7 @@
 
 **Lightweight personal AI API gateway — one endpoint for all your LLM providers**
 
-[![Version](https://img.shields.io/badge/Version-3.3.0-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.4.0-green.svg)](CHANGELOG.md)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-Try%20Now-10b981)](https://airelay.moyuday.com/demo)
 [![npm CLI](https://img.shields.io/npm/v/%40moyutech%2Fairelay?label=npm%20CLI&color=cb3837)](https://www.npmjs.com/package/@moyutech/airelay)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -84,15 +84,17 @@ Deploy https://github.com/MoyuFamily/ai-relay on this server using Docker per do
 </details>
 
 <details>
-<summary><strong>💻 Run Locally (<code>airelay</code> CLI · Direct Local Gateway for Claude Code / Codex / Antigravity)</strong></summary>
+<summary><strong>💻 Run Locally (<code>airelay</code> CLI · Built-in Web Admin Console + Direct Local Gateway)</strong></summary>
 
 ```bash
-# Install globally & start background daemon
+# Fastest zero-config start: launch local gateway + open built-in Web UI (/admin)
+npx @moyutech/airelay ui
+
+# Or install globally (npm / Homebrew):
 npm install -g @moyutech/airelay
-# Or install via Homebrew (macOS / Linux):
 brew install moyufamily/tap/airelay
 
-airelay init && airelay start -d   # or: airelay add (paste URL + sk- keys)
+airelay ui                         # opens http://127.0.0.1:3147/admin (or: airelay init)
 
 # Zero-pollution launch (never modifies ~/.zshrc):
 airelay run cc                     # Claude Code (/v1/messages)

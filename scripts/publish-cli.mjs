@@ -9,7 +9,9 @@
 //   pnpm run publish:cli -- --version 3.1.1  # explicit version override
 
 import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,7 +71,60 @@ try {
   run(process.execPath, [binPath, '--version']);
   run(process.execPath, [binPath, '--help'], { stdio: 'ignore' });
   run(process.execPath, [binPath, 'local:status'], { stdio: 'ignore' });
-  console.log('✓ Tarball smoke test passed (0 runtime dependencies)');
+  if (!fs.existsSync(path.join(unpackedDir, 'package', 'web', 'index.html'))) {
+    throw new Error('Expected bundled web/index.html inside tarball');
+  }
+
+  // Boot the unpacked zero-dependency binary on an ephemeral port and verify /admin + /api/admin/bootstrap
+  const freePort = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const p = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(p));
+    });
+    srv.on('error', reject);
+  });
+  const smokeHome = path.join(smokeDir, 'home');
+  fs.mkdirSync(smokeHome, { recursive: true });
+  const child = spawn(process.execPath, [binPath, 'start', '--host', '127.0.0.1', '--port', String(freePort)], {
+    env: { ...process.env, AIRELAY_HOME: smokeHome, RELAY_DATA_DIR: path.join(smokeHome, 'data') },
+    stdio: 'ignore',
+  });
+  try {
+    const base = `http://127.0.0.1:${freePort}`;
+    const deadline = Date.now() + 8000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      try {
+        const h = await fetch(`${base}/health`);
+        if (h.ok) {
+          const hj = await h.json();
+          if (hj.web_ui === true) {
+            ready = true;
+            break;
+          }
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (!ready) throw new Error('Unpacked CLI server failed to start with embedded WebUI');
+    const adminHtml = await fetch(`${base}/admin`);
+    if (adminHtml.status !== 200 || !(await adminHtml.text()).includes('/_airelay-web/app.js')) {
+      throw new Error(`Expected /admin HTML shell, got status ${adminHtml.status}`);
+    }
+    const appJs = await fetch(`${base}/_airelay-web/app.js`);
+    if (appJs.status !== 200) throw new Error(`Expected /_airelay-web/app.js 200, got ${appJs.status}`);
+    const boot = await fetch(`${base}/api/admin/bootstrap`);
+    if (boot.status !== 200) throw new Error(`Expected /api/admin/bootstrap 200, got ${boot.status}`);
+    const bootJson = await boot.json();
+    if (bootJson.canBootstrap !== true) {
+      throw new Error(`Expected canBootstrap=true on fresh local store, got ${JSON.stringify(bootJson)}`);
+    }
+  } finally {
+    child.kill('SIGTERM');
+  }
+  console.log('✓ Tarball smoke test passed (0 runtime dependencies + embedded WebUI & /api/admin)');
 } finally {
   fs.rmSync(smokeDir, { recursive: true, force: true });
 }

@@ -8,6 +8,21 @@
 
 （暂无）
 
+## [3.4.0] - 2026-12-10
+
+### Added
+
+- **CLI 内置完整 Web 管理后台（零 Docker / 零云端依赖）**：
+  - `@moyutech/airelay` 独立零依赖 npm 包新增内置静态 SPA 管理后台（复用 `AdminConsole` 单一代码源）及全部 `/api/admin/*`、`/api/local/*`、`/api/cron/probe` 路由，整包压缩体积仅 ~474 KB，仍保持 0 运行时依赖。
+  - 新增 `airelay ui`（别名 `airelay dashboard`）命令与 `airelay start --open` 参数：零配置一行命令即可拉起本地网关并在浏览器打开 `http://127.0.0.1:3147/admin`。
+  - 本地模式默认启用 `FileKVAdapter`（`~/.ai-relay/data/kv-store.json`），WebUI 修改服务商、API Key、Tier 路由、模型别名和优先级规则实时生效于 `/v1/*` 与 `/v1beta/*`，并自动兼容同步已有的 `~/.ai-relay/relay-config.json`；同时将本地转发流量写入用量统计与请求日志。
+  - `airelay run` 与 `airelay agent:install` 自动读取本地 WebUI 初始化生成的访问密钥；`/api/admin/*` 保持严格同源（不返回通配符 CORS）与 Bearer 鉴权。
+
+### Tests
+
+- 补充本地内置 WebUI 路由、路径穿越防护、`/api/admin/bootstrap` 初始化、CORS 隔离及通过 WebUI API 新增服务商后即时热生效的端到端回归测试。
+- 升级 `scripts/publish-cli.mjs` 发版冒烟测试，在隔离零依赖解包目录中真实启动 CLI 并校验 `/health`、`/admin`、`/_airelay-web/app.js` 与 `/api/admin/bootstrap`。
+
 ## [3.3.2] - 2026-12-08
 
 ### Fixed

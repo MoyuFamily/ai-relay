@@ -4,11 +4,14 @@
 
 import { loadProfile, loadOrCreateProfile } from './profile.js';
 import { resolveConfigSource } from '../lib/config-resolver.js';
+import { isWebUiAvailable, openBrowser } from './web-ui.js';
+import { getLocalKvFilePath } from './storage-bridge.js';
 
 export interface StartCommandOptions {
   config?: string;
   port?: string;
   host?: string;
+  open?: boolean;
 }
 
 export async function startCommand(options: StartCommandOptions = {}) {
@@ -35,57 +38,43 @@ export async function startCommand(options: StartCommandOptions = {}) {
   }
 
   // Resolve config source
-  let configSource = resolveConfigSource({
+  const configSource = resolveConfigSource({
     configArg: options.config,
     profile,
     env: process.env,
   });
 
-  if (!configSource) {
-    if (process.stdin.isTTY && process.stdout.isTTY) {
-      const { interactiveConfigSetup } = await import('../lib/interactive-config.js');
-      const configured = await interactiveConfigSetup();
-      if (configured) {
-        configSource = resolveConfigSource({
-          configArg: options.config,
-          profile,
-          env: process.env,
-        });
-      }
-    }
-    if (!configSource) {
-      console.error('❌ No configuration source found.\n');
-      console.log('You can:');
-      console.log('  1. Run setup wizard: airelay init');
-      console.log('  2. Login to cloud:   airelay login <cloud-url>');
-      console.log('  3. Use local config: airelay local:start --config ./relay-config.json');
-      console.log('  4. Use inline keys:  OPENAI_KEYS=sk-xxx airelay local:start\n');
-      process.exit(1);
-    }
-  }
-
   console.log('🚀 Starting AI Relay Local Server...\n');
   console.log(`   Device: ${profile.deviceName}`);
-  console.log(`   Config: ${configSource.describe()}`);
+  console.log(`   Config: ${configSource ? configSource.describe() : 'Local WebUI Store (' + getLocalKvFilePath() + ')'}`);
   console.log(`   Listen: http://${profile.listenHost}:${profile.listenPort}\n`);
 
   const { startLocalServer } = await import('./server.js');
   const server = await startLocalServer({
     profile,
     configArg: options.config,
-    configSource,
   });
 
+  const webUiUrl = `http://${profile.listenHost}:${server.port}/admin`;
   console.log('✅ Server started!\n');
+  if (isWebUiAvailable()) {
+    console.log(`   Web UI:   ${webUiUrl}`);
+  }
   console.log(`   Health:   http://${profile.listenHost}:${server.port}/health`);
   console.log(`   OpenAI:   http://${profile.listenHost}:${server.port}/v1`);
   console.log(`   Claude:   http://${profile.listenHost}:${server.port}`);
   console.log(`   Gemini:   http://${profile.listenHost}:${server.port}/v1beta`);
 
-  if (configSource.describe().startsWith('Cloud API')) {
+  if (configSource?.describe().startsWith('Cloud API')) {
     console.log('\n🔄 Syncing config from cloud every 30s, heartbeat every 60s');
   } else {
-    console.log('\n📋 Running in standalone mode (no cloud sync)');
+    console.log('\n📋 Running in standalone mode — manage providers & keys in Web UI');
+  }
+
+  if (options.open && isWebUiAvailable()) {
+    if (openBrowser(webUiUrl)) {
+      console.log(`🌐 Opened Web UI in browser: ${webUiUrl}`);
+    }
   }
 
   console.log('   Press Ctrl+C to stop\n');
@@ -123,6 +112,9 @@ export async function statusCommand() {
   console.log('Device:');
   console.log(`  Name: ${profile.deviceName}`);
   console.log(`  Listen: ${profile.listenHost}:${profile.listenPort}`);
+  if (isWebUiAvailable()) {
+    console.log(`  Web UI: http://${profile.listenHost}:${profile.listenPort}/admin`);
+  }
   console.log();
 
   // Config source
@@ -167,4 +159,30 @@ export async function statusCommand() {
   }
 
   console.log('═══════════════════════════════════════\n');
+}
+
+export interface UiCommandOptions {
+  config?: string;
+  port?: string;
+  host?: string;
+  open?: boolean;
+}
+
+export async function uiCommand(options: UiCommandOptions = {}) {
+  const { startDaemon } = await import('./daemon.js');
+  const started = await startDaemon({
+    config: options.config,
+    port: options.port,
+    host: options.host,
+  });
+  const webUiUrl = `http://${started.host}:${started.port}/admin`;
+  if (options.open !== false) {
+    if (openBrowser(webUiUrl)) {
+      console.log(`🌐 Opened Web UI: ${webUiUrl}`);
+    } else {
+      console.log(`🌐 Open in browser: ${webUiUrl}`);
+    }
+  } else {
+    console.log(`🌐 Web UI: ${webUiUrl}`);
+  }
 }

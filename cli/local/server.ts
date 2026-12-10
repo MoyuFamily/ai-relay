@@ -3,8 +3,15 @@
 // ============================================================
 
 import * as http from 'http';
-import type { LocalProfile } from './profile';
-import type { ConfigSource } from '../lib/config-source';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { getProfileDir, type LocalProfile } from './profile';
+import { FileConfigSource, type ConfigSource } from '../lib/config-source';
+import { ensureLocalDataDir, LocalFileKVConfigSource, syncRelayConfigFileToLocalKV } from './storage-bridge';
+import { handleLocalWebUi, isWebUiAvailable } from './web-ui';
+import { createUsageEvent, generateRequestId } from '../../src/lib/usage/sdk';
+import { createUsageStorage } from '../../src/lib/usage/factory';
+import { getDefaultRequestLogStore } from '../../src/lib/observability/request-log-store';
 import type { ConfigSnapshot, ConfigStore, ModelAliasConfig } from '../../src/lib/config-store/types';
 import type { ProviderConfig } from '../../src/lib/providers/types';
 import type { PriorityRule } from '../../src/lib/admin/priority-rules-core';
@@ -137,38 +144,79 @@ function toWebHeaders(rawHeaders: http.IncomingHttpHeaders): Headers {
 export async function startLocalServer(options: StartServerOptions): Promise<LocalServer> {
   const { profile, configArg, configSource: explicitSource } = options;
 
-  // Resolve config source
-  const configSource = explicitSource || resolveConfigSource({
+  // Resolve config source (falls back cleanly to embedded Local WebUI FileKV store)
+  const resolvedSource = explicitSource || resolveConfigSource({
     configArg,
     profile,
     env: process.env,
   });
 
-  if (!configSource) {
-    throw new Error(
-      'No configuration source found. Please:\n' +
-      '  - Login: airelay login <cloud-url>\n' +
-      '  - Use config file: airelay local:start --config ./config.json\n' +
-      '  - Set environment: export RELAY_CONFIG_PATH=./config.json'
-    );
+  const isDefaultLocalFile =
+    !explicitSource &&
+    !configArg &&
+    !process.env.RELAY_CONFIG_PATH &&
+    resolvedSource instanceof FileConfigSource;
+  const useLocalFileKV =
+    !explicitSource &&
+    (!resolvedSource || resolvedSource instanceof LocalFileKVConfigSource || isDefaultLocalFile);
+
+  let configSource: ConfigSource;
+  let relayConfigWatcher: fs.FSWatcher | undefined;
+
+  if (useLocalFileKV) {
+    ensureLocalDataDir();
+    const defaultRelayConfigPath = path.join(getProfileDir(), 'relay-config.json');
+    if (fs.existsSync(defaultRelayConfigPath)) {
+      const imported = await syncRelayConfigFileToLocalKV(defaultRelayConfigPath);
+      if (imported > 0) {
+        console.log('🔄 Synced ' + imported + ' provider/key update(s) from relay-config.json');
+      }
+      try {
+        let debounce: NodeJS.Timeout | undefined;
+        relayConfigWatcher = fs.watch(defaultRelayConfigPath, () => {
+          if (debounce) clearTimeout(debounce);
+          debounce = setTimeout(() => {
+            syncRelayConfigFileToLocalKV(defaultRelayConfigPath).catch(() => {});
+          }, 200);
+        });
+        relayConfigWatcher.unref?.();
+      } catch {
+        // Ignore watch errors on unsupported filesystems
+      }
+    }
+    configSource = new LocalFileKVConfigSource();
+  } else {
+    configSource = resolvedSource!;
   }
 
   console.log(`📋 Config source: ${configSource.describe()}`);
 
   let config: ConfigSnapshot | null = null;
-  let configVersion = 0;
+  let configVersion = 1;
   const pendingUsageEvents: Array<Record<string, unknown>> = [];
 
-  // Load initial config
-  try {
-    config = await configSource.load();
-    configVersion = config.version;
-    setDefaultConfigStore(new SnapshotConfigStore(() => config));
+  if (useLocalFileKV) {
+    setDefaultConfigStore(null);
     clearProvidersCache();
-    console.log(`✅ Config loaded (v${configVersion})`);
-  } catch (err) {
-    console.error('❌ Failed to load initial config:', (err as Error).message);
-    throw err;
+    try {
+      const initial = await configSource.load();
+      configVersion = initial.version || 1;
+    } catch {
+      configVersion = 1;
+    }
+    console.log(`✅ Local storage ready (v${configVersion})`);
+  } else {
+    // Load initial snapshot config (cloud sync, explicit --config, inline env, or tests)
+    try {
+      config = await configSource.load();
+      configVersion = config.version;
+      setDefaultConfigStore(new SnapshotConfigStore(() => config));
+      clearProvidersCache();
+      console.log(`✅ Config loaded (v${configVersion})`);
+    } catch (err) {
+      console.error('❌ Failed to load initial config:', (err as Error).message);
+      throw err;
+    }
   }
 
   // Setup config watching/syncing if supported
@@ -220,21 +268,65 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
 
   const requireAuth = !isLoopbackHost(profile.listenHost) || Boolean(process.env.RELAY_API_KEY?.trim());
   const isCloudConnected = Boolean(profile.cloudUrl && profile.deviceToken);
-  const recordLocalUsage = (event: Record<string, unknown>) => {
-    if (!isCloudConnected) return;
-    if (pendingUsageEvents.length >= 2000) {
-      pendingUsageEvents.splice(0, 200);
+  const recordLocalUsage = (event: {
+    provider: string;
+    model: string;
+    apiKeyHash: string;
+    statusCode: number;
+    promptTokens: number;
+    completionTokens: number;
+    latencyMs: number;
+    isStream: boolean;
+  }) => {
+    if (isCloudConnected) {
+      if (pendingUsageEvents.length >= 2000) {
+        pendingUsageEvents.splice(0, 200);
+      }
+      pendingUsageEvents.push(event);
     }
-    pendingUsageEvents.push(event);
+    if (useLocalFileKV) {
+      const usageEvent = createUsageEvent(event);
+      createUsageStorage()
+        .then((storage) => storage.record(usageEvent))
+        .catch(() => {});
+      const logStore = getDefaultRequestLogStore();
+      logStore
+        .append({
+          traceId: usageEvent.requestId || generateRequestId(),
+          timestamp: new Date().toISOString(),
+          apiKeyHash: event.apiKeyHash,
+          model: event.model,
+          provider: event.provider,
+          status: event.statusCode >= 200 && event.statusCode < 400 ? 'success' : 'error',
+          httpStatus: event.statusCode,
+          latencyMs: event.latencyMs,
+          promptTokens: event.promptTokens,
+          completionTokens: event.completionTokens,
+          totalTokens: event.promptTokens + event.completionTokens,
+          isStream: event.isStream,
+        })
+        .catch(() => {});
+    }
   };
+
+  let adminApiModulePromise: Promise<typeof import('./admin-api')> | null = null;
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const isAdminOrInternalApi =
+      url.pathname === '/api/admin' ||
+      url.pathname.startsWith('/api/admin/') ||
+      url.pathname.startsWith('/api/local/') ||
+      url.pathname === '/api/cron/probe' ||
+      url.pathname === '/api/status';
 
-    // CORS preflight support for local browser tools
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta, X-Request-ID');
+    // CORS preflight support for local browser tools on /v1/* and /v1beta/*;
+    // keep /api/admin/* strictly same-origin (no wildcard CORS).
+    if (!isAdminOrInternalApi) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta, X-Request-ID');
+    }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -243,11 +335,30 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
 
     if (url.pathname === '/health' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', version: pkg.version, config_version: configVersion }));
+      res.end(JSON.stringify({ status: 'ok', version: pkg.version, config_version: configVersion, web_ui: isWebUiAvailable() }));
+      return;
+    }
+
+    // Embedded WebUI static SPA & assets (/, /admin, /_airelay-web/*)
+    if (handleLocalWebUi(req, res, url)) {
       return;
     }
 
     const webHeaders = toWebHeaders(req.headers);
+
+    // Embedded Admin & Local API routes
+    if (isAdminOrInternalApi) {
+      if (!useLocalFileKV) {
+        ensureLocalDataDir();
+      }
+      adminApiModulePromise ??= import('./admin-api');
+      const { handleLocalAdminApi } = await adminApiModulePromise;
+      const handled = await handleLocalAdminApi(req, res, url, webHeaders);
+      if (handled) return;
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Not Found', code: 404 } }));
+      return;
+    }
     if (requireAuth) {
       const fakeReq = new Request(url.toString(), { headers: webHeaders });
       if (!(await validateAuth(fakeReq))) {
@@ -492,7 +603,7 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
             clientAbortController.signal.removeEventListener('abort', onStreamAbort);
             if (!res.writableEnded) res.end();
           }
-          if (isCloudConnected) {
+          if (isCloudConnected || useLocalFileKV) {
             recordLocalUsage({
               provider: provider.name,
               model: parsedAction.model,
@@ -661,8 +772,8 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
         let responseText = await response.text();
         const needsChatFromAnthropic = apiType === 'chat' && provider.headerFormat === 'anthropic';
         const needsAnthropicFromOpenAI = apiType === 'anthropicMessages' && provider.headerFormat !== 'anthropic';
-        // Skip JSON.parse entirely in standalone mode when no protocol translation is needed.
-        if (response.ok && (needsChatFromAnthropic || needsAnthropicFromOpenAI || isCloudConnected)) {
+        // Skip JSON.parse when no protocol translation or usage recording is needed.
+        if (response.ok && (needsChatFromAnthropic || needsAnthropicFromOpenAI || isCloudConnected || useLocalFileKV)) {
           try {
             const parsed = JSON.parse(responseText);
             if (needsChatFromAnthropic) {
@@ -670,7 +781,7 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
             } else if (needsAnthropicFromOpenAI) {
               responseText = JSON.stringify(transformOpenAIToAnthropic(parsed, body.model));
             }
-            if (isCloudConnected) {
+            if (isCloudConnected || useLocalFileKV) {
               recordLocalUsage({
                 provider: provider.name,
                 model: body.model,
@@ -727,6 +838,7 @@ export async function startLocalServer(options: StartServerOptions): Promise<Loc
         port: actualPort,
         async stop() {
           if (heartbeatInterval) clearInterval(heartbeatInterval);
+          relayConfigWatcher?.close();
           configSource.dispose?.();
           setDefaultConfigStore(null);
           return new Promise((done) => {
