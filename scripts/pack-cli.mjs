@@ -216,9 +216,17 @@ const npmReadme = `<div align="center">
 
 ---
 
+## Open the local dashboard
+
+\`\`\`bash
+npx @moyutech/airelay@latest ui
+\`\`\`
+
+Save the generated access key, click **Confirm & Lock**, then add a provider and send a test message in **Setup**. If a previous version is running in the background, run \`npx @moyutech/airelay@latest stop\` first.
+
 ## ✨ Why \`@moyutech/airelay\`?
 
-- **🖥️ Built-in Web Admin Console (Zero Docker / Cloud Required)** — Run \`npx @moyutech/airelay ui\` to launch the full visual Admin Console at \`http://127.0.0.1:3147/admin\` (manage providers, keys, Tier routing, live request logs, usage trends, balance probes) backed by local persistent disk storage (\`~/.ai-relay/data/kv-store.json\`).
+- **🖥️ Built-in Web Admin Console** — Manage providers, keys, routing, request logs, and usage at \`http://127.0.0.1:3147/admin\`. Local settings persist in \`~/.ai-relay/data/kv-store.json\`.
 - **⚡ Zero Dependencies & Background Daemon** — Self-contained ESM package; run in background (\`airelay start -d\`) or install as macOS \`launchd\` / Linux \`systemd\` login service (\`airelay service install\`).
 - **🎯 First-Class \`cc\`, \`codex\` & \`agy\` Support** — Zero-pollution \`airelay run <cc|codex|agy>\` (never pollutes \`~/.zshrc\`) or persistent \`airelay agent:install <cc|codex|agy>\` with automatic backups.
 - **🔀 Tri-Protocol Engine (OpenAI + Claude + Gemini Native)** — Full \`/v1/chat/completions\`, \`/v1/responses\`, \`/v1/messages\`, and \`/v1beta/models/{model}:streamGenerateContent\` cross-protocol translation.
@@ -230,11 +238,7 @@ const npmReadme = `<div align="center">
 ## 🚀 Quick Start
 
 \`\`\`bash
-# Option 1 (Fastest): Zero-config launch with built-in Web Admin Console
-npx @moyutech/airelay ui
-# -> Starts local gateway at http://127.0.0.1:3147 and opens /admin in your browser
-
-# Option 2: Install globally & use CLI + zero-pollution agent launcher
+# Install globally to use the airelay command
 npm install -g @moyutech/airelay
 airelay ui             # or: airelay init && airelay start -d
 
@@ -243,10 +247,10 @@ airelay run cc
 airelay run codex
 airelay run agy
 
-# Option 3: One-line pair with your deployed Cloudflare / Vercel / Docker console
+# Pair with your deployed Cloudflare / Vercel / Docker console
 npx @moyutech/airelay connect https://your-relay.example.com --code AR-XXXX-XXXX
 
-# Option 4: Inline environment variables (no files needed)
+# Start with inline environment variables
 OPENAI_KEYS="sk-key-1,sk-key-2" CLAUDE_KEYS="sk-ant-key-1" npx @moyutech/airelay start -d
 \`\`\`
 

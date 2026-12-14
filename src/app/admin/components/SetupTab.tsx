@@ -20,6 +20,7 @@ interface SetupData {
 }
 
 interface Props {
+  embedded?: boolean;
   t: any;
   lang?: 'zh' | 'en';
   apiKey?: string;
@@ -99,7 +100,7 @@ function CheckRow({ label, ok, hint, guide, t }: { label: string; ok: boolean; h
   );
 }
 
-export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loading, onRunChecks, onOpenKeys, onQuickAddProvider }: Props) {
+export default function SetupTab({ embedded, t, lang = 'zh', apiKey = '', setupData, loading, onRunChecks, onOpenKeys, onQuickAddProvider }: Props) {
   const [origin, setOrigin] = useState('https://your-relay.example.com');
   const [snippetTab, setSnippetTab] = useState<ClientSnippetTab>('openai');
   const [copied, setCopied] = useState(false);
@@ -139,20 +140,20 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
     .filter((envKey): envKey is string => Boolean(envKey))
     .slice(0, 5);
 
-  // Keep selected test provider/model synced with configured providers
-  useEffect(() => {
-    if (readyProviders.length === 0) return;
-    const current = readyProviders.find((p) => p.id === testProviderId) || readyProviders[0];
-    if (current.id !== testProviderId) {
-      setTestProviderId(current.id);
-      setTestModelId(current.models?.[0]?.id || '');
-    } else if (!testModelId && current.models?.[0]?.id) {
-      setTestModelId(current.models[0].id);
-    }
-  }, [readyProviders, testProviderId, testModelId]);
-
   const selectedTestProvider = readyProviders.find((p) => p.id === testProviderId) || readyProviders[0];
-  const sampleModel = selectedTestProvider?.models?.[0]?.id || 'gpt-6-luna';
+  useEffect(() => {
+    const id = selectedTestProvider?.id || '';
+    if (id !== testProviderId) {
+      setTestProviderId(id);
+      setTestModelId(selectedTestProvider?.models?.[0]?.id || '');
+      setTestResult(null);
+    }
+  }, [selectedTestProvider, testProviderId]);
+
+  const sampleModel = testModelId.trim() || testResult?.model || selectedTestProvider?.models?.[0]?.id || 'YOUR_MODEL_ID';
+  const quotedModel = JSON.stringify(sampleModel);
+  const shellModel = quotedModel.replaceAll("'", '\\u0027');
+  const localCli = embedded && /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin);
 
   const isZh = lang === 'zh';
   const isCf = setupData?.isCloudflare || setupData?.runtime === 'cloudflare';
@@ -299,7 +300,7 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
   const snippets: Record<ClientSnippetTab, { label: string; code: string }> = {
     openai: {
       label: 'OpenAI SDK',
-      code: `from openai import OpenAI\n\nclient = OpenAI(\n    api_key="YOUR_RELAY_API_KEY",\n    base_url="${origin}/v1",\n)\nresp = client.chat.completions.create(\n    model="${sampleModel}",\n    messages=[{"role": "user", "content": "Hello!"}],\n)\nprint(resp.choices[0].message.content)`,
+      code: `from openai import OpenAI\n\nclient = OpenAI(\n    api_key="YOUR_RELAY_API_KEY",\n    base_url="${origin}/v1",\n)\nresp = client.chat.completions.create(\n    model=${quotedModel},\n    messages=[{"role": "user", "content": "Hello!"}],\n)\nprint(resp.choices[0].message.content)`,
     },
     claude: {
       label: 'Claude Code',
@@ -315,11 +316,13 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
     },
     curl: {
       label: 'curl',
-      code: `curl -X POST "${origin}/v1/chat/completions" \\\n  -H "Authorization: Bearer YOUR_RELAY_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${sampleModel}","messages":[{"role":"user","content":"Hello!"}]}'`,
+      code: `curl -X POST "${origin}/v1/chat/completions" \\\n  -H "Authorization: Bearer YOUR_RELAY_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":${shellModel},"messages":[{"role":"user","content":"Hello!"}]}'`,
     },
     cli: {
       label: isZh ? '本地 CLI' : 'Local CLI',
-      code: `airelay login ${origin}\nairelay local:start`,
+      code: localCli
+        ? `npx @moyutech/airelay@latest run cc --cloud ${origin}`
+        : `airelay login ${origin}\nairelay local:start`,
     },
   };
 
@@ -469,6 +472,7 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
           <>
             <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
               <select
+                disabled={testRunning}
                 value={selectedTestProvider?.id || ''}
                 onChange={(e) => {
                   const nextId = e.target.value;
@@ -476,6 +480,7 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
                   const found = readyProviders.find((p) => p.id === nextId);
                   setTestModelId(found?.models?.[0]?.id || '');
                   setTestResult(null);
+                  setCopied(false);
                 }}
                 style={{
                   padding: '0.5rem 0.75rem',
@@ -496,7 +501,12 @@ export default function SetupTab({ t, lang = 'zh', apiKey = '', setupData, loadi
               <input
                 type="text"
                 value={testModelId}
-                onChange={(e) => setTestModelId(e.target.value)}
+                disabled={testRunning}
+                onChange={(e) => {
+                  setTestModelId(e.target.value);
+                  setTestResult(null);
+                  setCopied(false);
+                }}
                 list="setup-live-test-models"
                 placeholder={isZh ? '模型 ID（留空自动选默认模型）' : 'Model ID (blank = default)'}
                 style={{

@@ -49,7 +49,7 @@ jobs:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          EXTRA_ARGS=(--provenance)
+          EXTRA_ARGS=(--provenance --browser)
 
           if [ -n "${{ inputs.version_override }}" ]; then
             EXTRA_ARGS+=(--version "${{ inputs.version_override }}")

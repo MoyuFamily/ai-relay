@@ -57,6 +57,9 @@ jobs:
           fi
           exit "$rc"
 
+      - name: Test the packed CLI in Chrome
+        run: pnpm run publish:cli -- --smoke-only --browser
+
       - name: Build
         run: pnpm run build
         env:

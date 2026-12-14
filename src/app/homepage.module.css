@@ -228,6 +228,7 @@
 
 .heroInner {
   display: flex;
+  min-width: 0;
   width: min(880px, 100%);
   flex-direction: column;
   align-items: center;
@@ -284,17 +285,31 @@
 }
 
 .heroSubtitle {
+  text-wrap: balance;
   margin: 22px 0 0;
   font-size: clamp(1.28rem, 2.4vw, 2rem);
   color: var(--text);
 }
 
 .heroDescription {
+  text-wrap: pretty;
   max-width: 740px;
   margin: 18px 0 0;
   color: var(--muted);
   font-size: 1.05rem;
   line-height: 1.8;
+}
+
+.heroInner > .codeBlock {
+  width: min(100%, 400px);
+  text-align: left;
+}
+
+.heroInner > .codeBlock pre {
+  padding: 12px;
+  font-size: clamp(0.78rem, 3.8vw, 0.9rem);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .heroActions {
@@ -1157,7 +1172,24 @@
 
   .hero {
     min-height: auto;
-    padding: 150px 0 68px;
+    padding: 118px 0 68px;
+  }
+
+  .heroLogo {
+    width: 66px;
+    height: 66px;
+    margin-bottom: 14px;
+  }
+
+  .heroLogo svg {
+    width: 48px;
+    height: 48px;
+  }
+
+  .heroDescription {
+    margin-top: 12px;
+    font-size: 0.96rem;
+    line-height: 1.6;
   }
 
   .heroActions,

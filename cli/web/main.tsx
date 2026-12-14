@@ -22,7 +22,7 @@ function LocalWebApp() {
   } else if (pathname.startsWith('/admin/local-relay')) {
     content = <LocalRelayConsole />;
   } else {
-    content = <AdminConsole />;
+    content = <AdminConsole embedded />;
   }
 
   return (

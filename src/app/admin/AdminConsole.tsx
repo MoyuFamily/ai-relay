@@ -43,7 +43,7 @@ const GITHUB_REPO_URL = 'https://github.com/MoyuFamily/ai-relay';
 const CF_DEPLOY_URL = 'https://deploy.workers.cloudflare.com/?url=https://github.com/MoyuFamily/ai-relay';
 const VERCEL_DEPLOY_URL = 'https://vercel.com/new/clone?repository-url=https://github.com/MoyuFamily/ai-relay&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22upstash%22%2C%22productSlug%22%3A%22upstash-kv%22%2C%22protocol%22%3A%22storage%22%7D%5D';
 
-export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: boolean }) {
+export default function AdminConsole({ isDemoRoute = false, embedded = false }: { isDemoRoute?: boolean; embedded?: boolean }) {
   const [apiKey, setApiKey] = useState(isDemoRoute ? 'demo-readonly' : '');
   const [demoMode, setDemoMode] = useState(isDemoRoute);
   const [lang, setLang] = useState<'zh' | 'en'>('zh');
@@ -990,6 +990,7 @@ export default function AdminConsole({ isDemoRoute = false }: { isDemoRoute?: bo
       <div className="content-area">
         {activeTab === 'setup' && (
           <SetupTab
+            embedded={embedded}
             t={t}
             lang={lang}
             apiKey={apiKey}

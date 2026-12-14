@@ -6,10 +6,11 @@
 //   pnpm run publish:cli                     # uses existing `npm login` session
 //   NPM_TOKEN=npm_xxx pnpm run publish:cli   # token-based non-interactive publish
 //   pnpm run publish:cli -- --dry-run        # full pack + smoke test + dry-run
+//   pnpm run publish:cli -- --smoke-only --browser  # test with installed Chrome, skip publishing
 //   pnpm run publish:cli -- --version 3.1.1  # explicit version override
 
-import { spawnSync } from 'node:child_process';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as os from 'node:os';
@@ -26,6 +27,37 @@ const npmCmd = isWindows ? 'npm.cmd' : 'npm';
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
 const provenance = args.includes('--provenance');
+
+async function checkAdminInBrowser(base) {
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage({ locale: 'en-US' });
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.goto(base + '/admin');
+    const confirm = page.getByRole('button', { name: /Confirm & Lock|确认并锁定/ });
+    const [bootstrap, setup] = await Promise.all([
+      page.waitForResponse((res) => res.url() === base + '/api/admin/bootstrap' && res.request().method() === 'POST'),
+      page.waitForResponse(base + '/api/admin/setup'),
+      confirm.click(),
+    ]);
+    if (bootstrap.status() !== 201) throw new Error('Admin initialization failed: ' + bootstrap.status());
+    if (!setup.ok()) throw new Error('Could not load setup data: ' + setup.status());
+    const activeTab = page.locator('.admin-desktop-tabs .tab-btn.active');
+    await activeTab.filter({ hasText: /Setup|初始化向导/ }).waitFor();
+    await page.getByRole('button', { name: /Add First Key|添加第一个密钥/ }).waitFor();
+    await page.getByRole('button', { name: /^(Local CLI|本地 CLI)$/ }).click();
+    await page.getByText('npx @moyutech/airelay@latest run cc --cloud ' + base, { exact: true }).waitFor();
+    await page.reload();
+    await activeTab.filter({ hasText: /Overview|运行概览/ }).waitFor();
+    if (errors.length) throw new Error('WebUI failed: ' + errors.join(', '));
+    console.log('✓ Chrome: first-time setup and signed-in reload passed');
+  } finally {
+    await browser.close();
+  }
+}
 
 function getFlagValue(flag) {
   const idx = args.indexOf(flag);
@@ -68,9 +100,15 @@ try {
   run('tar', ['-xzf', path.join(smokeDir, tgz), '-C', unpackedDir]);
 
   const binPath = path.join(unpackedDir, 'package', 'bin', 'airelay.mjs');
-  run(process.execPath, [binPath, '--version']);
-  run(process.execPath, [binPath, '--help'], { stdio: 'ignore' });
-  run(process.execPath, [binPath, 'local:status'], { stdio: 'ignore' });
+  const smokeHome = path.join(smokeDir, 'home');
+  fs.mkdirSync(smokeHome, { recursive: true });
+  const isolated = {
+    cwd: smokeHome,
+    env: { PATH: process.env.PATH, AIRELAY_HOME: smokeHome, RELAY_DATA_DIR: path.join(smokeHome, 'data') },
+  };
+  run(process.execPath, [binPath, '--version'], isolated);
+  run(process.execPath, [binPath, '--help'], { ...isolated, stdio: 'ignore' });
+  run(process.execPath, [binPath, 'local:status'], { ...isolated, stdio: 'ignore' });
   if (!fs.existsSync(path.join(unpackedDir, 'package', 'web', 'index.html'))) {
     throw new Error('Expected bundled web/index.html inside tarball');
   }
@@ -85,12 +123,11 @@ try {
     });
     srv.on('error', reject);
   });
-  const smokeHome = path.join(smokeDir, 'home');
-  fs.mkdirSync(smokeHome, { recursive: true });
   const child = spawn(process.execPath, [binPath, 'start', '--host', '127.0.0.1', '--port', String(freePort)], {
-    env: { ...process.env, AIRELAY_HOME: smokeHome, RELAY_DATA_DIR: path.join(smokeHome, 'data') },
+    ...isolated,
     stdio: 'ignore',
   });
+  const closed = once(child, 'close');
   try {
     const base = `http://127.0.0.1:${freePort}`;
     const deadline = Date.now() + 8000;
@@ -110,10 +147,11 @@ try {
     }
     if (!ready) throw new Error('Unpacked CLI server failed to start with embedded WebUI');
     const adminHtml = await fetch(`${base}/admin`);
-    if (adminHtml.status !== 200 || !(await adminHtml.text()).includes('/_airelay-web/app.js')) {
+    const scriptPath = (await adminHtml.text()).match(/src="(\/_airelay-web\/app\.js\?v=[a-f0-9]+)"/)?.[1];
+    if (adminHtml.status !== 200 || !scriptPath) {
       throw new Error(`Expected /admin HTML shell, got status ${adminHtml.status}`);
     }
-    const appJs = await fetch(`${base}/_airelay-web/app.js`);
+    const appJs = await fetch(base + scriptPath);
     if (appJs.status !== 200) throw new Error(`Expected /_airelay-web/app.js 200, got ${appJs.status}`);
     const boot = await fetch(`${base}/api/admin/bootstrap`);
     if (boot.status !== 200) throw new Error(`Expected /api/admin/bootstrap 200, got ${boot.status}`);
@@ -121,13 +159,17 @@ try {
     if (bootJson.canBootstrap !== true) {
       throw new Error(`Expected canBootstrap=true on fresh local store, got ${JSON.stringify(bootJson)}`);
     }
+    if (args.includes('--browser')) await checkAdminInBrowser(base);
   } finally {
     child.kill('SIGTERM');
+    await closed;
   }
   console.log('✓ Tarball smoke test passed (0 runtime dependencies + embedded WebUI & /api/admin)');
 } finally {
   fs.rmSync(smokeDir, { recursive: true, force: true });
 }
+
+if (args.includes('--smoke-only')) process.exit(0);
 
 // 3. Publish to npm (supports NPM_TOKEN / NODE_AUTH_TOKEN, OIDC in CI, or local `npm login`)
 console.log(`\n▶ Step 3/3: ${dryRun ? 'Dry-run publishing' : 'Publishing'} airelay to npm...`);
