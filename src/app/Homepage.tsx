@@ -43,10 +43,11 @@ const content = {
       admin: '管理后台',
     },
     hero: {
-      badge: 'Cloudflare Workers 一键部署 · Vercel · Docker 自部署 · 本地 CLI · OpenAI / Anthropic 兼容',
+      badge: '本地 CLI · Docker · Cloudflare Workers · Vercel',
       title: 'AI Relay',
-      subtitle: '轻量、开箱即用的个人 AI API 网关 — 一个端点，统一路由所有大模型',
-      description: '支持 Cloudflare Workers 与 Vercel 一键部署、Docker 自托管与本机 CLI 运行。部署后打开 /admin 自动生成并锁定访问密钥，2 分钟拥有多 Provider 路由、多 Key 轮换、OpenAI ↔ Anthropic 跨协议转换、Fallback 与可视化管理后台。',
+      subtitle: '个人 AI API 网关，一个地址接入多个模型',
+      description: '在浏览器里添加服务商、测试模型，再接入 Claude Code 或 Codex。网关自动轮换密钥，服务中断时切换线路。',
+      local: '本地启动管理后台 · Node.js 18+',
       quickstart: '2 分钟部署',
       demo: '免登录在线体验',
       github: 'GitHub',
@@ -169,10 +170,11 @@ const content = {
       admin: 'Admin',
     },
     hero: {
-      badge: 'Cloudflare Workers One-Click · Vercel · Docker Self-Host · Local CLI · OpenAI & Anthropic',
+      badge: 'Local CLI · Docker · Cloudflare Workers · Vercel',
       title: 'AI Relay',
-      subtitle: 'Lightweight personal AI API gateway — one endpoint for all your LLM providers',
-      description: 'One-click deploy to Cloudflare Workers or Vercel, self-host with Docker, or run the local CLI. Open /admin after deploy to auto-generate and lock your access key — multi-provider routing, key rotation, OpenAI ↔ Anthropic translation, fallback, and a visual Admin console ready in 2 minutes.',
+      subtitle: 'One personal AI gateway for all your models',
+      description: 'Add providers and test models in your browser, then point Claude Code or Codex at one endpoint. AI Relay rotates keys and switches providers when an upstream fails.',
+      local: 'Run the local dashboard · Node.js 18+',
       quickstart: 'Deploy in 2 minutes',
       demo: 'Try Live Demo',
       github: 'GitHub',
@@ -482,6 +484,14 @@ export default function Homepage({ providers }: { providers: HomepageProvider[] 
           </div>
           <p className={styles.heroSubtitle}>{t.hero.subtitle}</p>
           <p className={styles.heroDescription}>{t.hero.description}</p>
+          <CodeBlock
+            id="local-ui"
+            label={t.hero.local}
+            code="npx @moyutech/airelay@latest ui"
+            language={language}
+            copiedId={copiedId}
+            onCopy={handleCopy}
+          />
           <div className={styles.heroActions}>
             <a className={styles.primaryButton} href="#quickstart">
               {t.hero.quickstart}

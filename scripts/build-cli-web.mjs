@@ -6,6 +6,7 @@
 // into a self-contained static bundle served at `/admin` by the local CLI.
 
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,6 +70,9 @@ export function buildCliWebUi(outDir) {
       '--jsx=automatic',
       '--minify',
       '--define:process.env.NODE_ENV="production"',
+      // Next injects deployment metadata for hosted builds. The local SPA has no Node process.
+      '--define:process.env.NEXT_PUBLIC_DEPLOY_TIME=undefined',
+      '--define:process.env.NEXT_PUBLIC_DEPLOY_COMMIT=undefined',
       '--public-path=/_airelay-web/',
       '--entry-names=app',
       '--chunk-names=chunk-[hash]',
@@ -96,6 +100,10 @@ export function buildCliWebUi(outDir) {
   }
 
   const hasCss = fs.existsSync(path.join(outDir, 'app.css'));
+  const assetUrl = (file) => {
+    const hash = createHash('sha256').update(fs.readFileSync(path.join(outDir, file))).digest('hex');
+    return `/_airelay-web/${file}?v=${hash.slice(0, 16)}`;
+  };
   const indexHtml = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -103,11 +111,11 @@ export function buildCliWebUi(outDir) {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AI Relay — Local Admin Console</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  ${hasCss ? '<link rel="stylesheet" href="/_airelay-web/app.css" />' : ''}
+  ${hasCss ? `<link rel="stylesheet" href="${assetUrl('app.css')}" />` : ''}
 </head>
 <body style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background-color:#0a0a0f;color:#e0e0e0;">
   <div id="root"></div>
-  <script type="module" src="/_airelay-web/app.js"></script>
+  <script type="module" src="${assetUrl('app.js')}"></script>
 </body>
 </html>
 `;

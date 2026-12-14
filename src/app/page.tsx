@@ -1,4 +1,5 @@
 import { PROVIDERS } from '@/lib/providers';
+import pkg from '../../package.json';
 import Homepage, { type HomepageProvider } from './Homepage';
 
 export const dynamic = 'force-static';
@@ -11,7 +12,7 @@ const JSON_LD = {
   name: 'AI Relay',
   applicationCategory: 'DeveloperApplication',
   operatingSystem: 'Cross-platform (Cloudflare Workers, Vercel, Docker, macOS, Linux, Windows)',
-  softwareVersion: '3.3.2',
+  softwareVersion: pkg.version,
   license: 'https://opensource.org/licenses/MIT',
   url: 'https://airelay.moyuday.com',
   downloadUrl: 'https://www.npmjs.com/package/@moyutech/airelay',
