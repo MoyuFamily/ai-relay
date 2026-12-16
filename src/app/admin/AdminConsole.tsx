@@ -112,6 +112,7 @@ export default function AdminConsole({ isDemoRoute = false, embedded = false }: 
     handleRefreshBalances,
     handleUpdateProviderSettings,
     handleUpdateKeyMeta,
+    handleReorderKeys,
   } = useAdminHandlers(apiKey, t);
 
   // Load language settings on mount
@@ -1067,6 +1068,7 @@ export default function AdminConsole({ isDemoRoute = false, embedded = false }: 
             onRefreshBalances={handleRefreshBalances}
             onUpdateProviderSettings={handleUpdateProviderSettings}
             onUpdateKeyMeta={handleUpdateKeyMeta}
+            onReorderKeys={handleReorderKeys}
             apiKey={apiKey}
           />
         )}

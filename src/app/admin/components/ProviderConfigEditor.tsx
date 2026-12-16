@@ -49,6 +49,7 @@ interface ProviderConfigEditorProps {
       tier?: 1 | 2 | 3;
       weight?: number;
       priceMultiplier?: number;
+      keyStrategy?: 'round-robin' | 'fill-first';
       modelMapping?: Record<string, string>;
     }
   ) => Promise<void>;
@@ -65,6 +66,7 @@ interface ProviderConfigEditorProps {
       restore?: boolean;
     }
   ) => Promise<void>;
+  onReorderKeys?: (providerId: string, order: string[]) => Promise<boolean | void>;
   providerBalance?: ProviderBalanceInfo;
   onRefreshBalance?: () => Promise<void>;
   apiKey?: string;
@@ -96,6 +98,7 @@ export default function ProviderConfigEditor({
   onDeleteCustomProvider,
   onUpdateProviderSettings,
   onUpdateKeyMeta,
+  onReorderKeys,
   providerBalance,
   onRefreshBalance,
   apiKey,
@@ -116,7 +119,9 @@ export default function ProviderConfigEditor({
   const [tierDraft, setTierDraft] = useState<1 | 2 | 3>(2);
   const [weightDraft, setWeightDraft] = useState('1');
   const [multiplierDraft, setMultiplierDraft] = useState('');
+  const [keyStrategyDraft, setKeyStrategyDraft] = useState<'round-robin' | 'fill-first'>('round-robin');
   const [mappingRows, setMappingRows] = useState<Array<{ from: string; to: string }>>([]);
+  const [reorderAnnouncement, setReorderAnnouncement] = useState('');
 
   // Per-key inline metadata editor state
   const [editingKeyHash, setEditingKeyHash] = useState<string | null>(null);
@@ -131,6 +136,7 @@ export default function ProviderConfigEditor({
   >([]);
 
   const currentProviderObj = selectedProvider ? data.providers.find((p) => p.id === selectedProvider) : undefined;
+  const isFillFirst = currentProviderObj?.keyStrategy === 'fill-first';
   const providerTemplate = selectedProvider ? findProviderTemplate(selectedProvider) : undefined;
   const providerModels = useMemo(() => currentProviderObj?.models || [], [currentProviderObj]);
 
@@ -155,6 +161,7 @@ export default function ProviderConfigEditor({
     setBatchMode(false);
     setEditingKeyHash(null);
     setModelBatchResults([]);
+    setReorderAnnouncement('');
   }, [selectedProvider]);
 
   useEffect(() => {
@@ -164,6 +171,7 @@ export default function ProviderConfigEditor({
     setMultiplierDraft(
       currentProviderObj.priceMultiplier !== undefined ? String(currentProviderObj.priceMultiplier) : ''
     );
+    setKeyStrategyDraft(currentProviderObj.keyStrategy === 'fill-first' ? 'fill-first' : 'round-robin');
     const entries = Object.entries(currentProviderObj.modelMapping || {}).map(([from, to]) => ({ from, to }));
     setMappingRows(entries);
   }, [currentProviderObj]);
@@ -175,8 +183,26 @@ export default function ProviderConfigEditor({
     await onUpdateProviderSettings(selectedProvider, {
       tier: tierDraft,
       weight,
+      keyStrategy: keyStrategyDraft,
       ...(mult !== undefined && Number.isFinite(mult) && mult >= 0 ? { priceMultiplier: mult } : {}),
     });
+  };
+
+  const handleMoveKey = async (index: number, delta: -1 | 1) => {
+    if (!selectedProvider || !providerKeys || !onReorderKeys) return;
+    const targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= providerKeys.length) return;
+    const nextKeys = [...providerKeys];
+    const [moved] = nextKeys.splice(index, 1);
+    nextKeys.splice(targetIndex, 0, moved);
+    const ok = await onReorderKeys(selectedProvider, nextKeys.map((k) => k.hash));
+    if (ok !== false) {
+      setReorderAnnouncement(
+        isZh
+          ? `已将密钥 ${moved.masked} 移至第 ${targetIndex + 1} 位（共 ${nextKeys.length} 个）`
+          : `Moved key ${moved.masked} to position ${targetIndex + 1} of ${nextKeys.length}`
+      );
+    }
   };
 
   const handleSaveModelMapping = async () => {
@@ -783,18 +809,53 @@ export default function ProviderConfigEditor({
               padding: '0.5rem 0.75rem',
             }}>
               💡 {isZh
-                ? '当前显示的是环境变量中的密钥；在上方添加或删除密钥后将自动切换为后台托管存储。'
-                : 'Showing keys from environment variables. Adding or removing a key here migrates management to persistent storage.'}
+                ? '当前显示的是环境变量中的密钥；在上方添加、删除或调整密钥顺序后将自动切换为后台托管存储。'
+                : 'Showing keys from environment variables. Adding, removing, or reordering a key here migrates management to persistent storage.'}
             </div>
           )}
 
           {/* Existing Keys List */}
           <div>
-            <div style={{ fontSize: '0.82rem', color: '#94a3b8', fontWeight: 600, marginBottom: '0.45rem' }}>
-              {isZh
-                ? `已配置密钥（${providerKeys?.length || 0}）`
-                : `Configured Keys (${providerKeys?.length || 0})`}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.45rem' }}>
+              <span style={{ fontSize: '0.82rem', color: '#94a3b8', fontWeight: 600 }}>
+                {isZh
+                  ? `已配置密钥（${providerKeys?.length || 0}）`
+                  : `Configured Keys (${providerKeys?.length || 0})`}
+              </span>
+              {isFillFirst && (
+                <span style={{
+                  fontSize: '0.7rem',
+                  padding: '0.1rem 0.45rem',
+                  borderRadius: '999px',
+                  backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                  color: '#93c5fd',
+                  border: '1px solid rgba(59, 130, 246, 0.28)',
+                  fontWeight: 600,
+                }}>
+                  {isZh ? '优先用满' : 'Fill-First'}
+                </span>
+              )}
             </div>
+            {isFillFirst && (
+              <p style={{ margin: '0 0 0.5rem', fontSize: '0.75rem', color: '#94a3b8', lineHeight: 1.45 }}>
+                {isZh
+                  ? '按列表顺序优先使用第一个可用密钥；冷却、耗尽或失效后顺延，冷却到期自动切回。单 Key 权重在优先用满模式下不生效。'
+                  : 'Uses the first eligible key in list order, failing over when cooled down, exhausted, or invalid, and returning once cooldown expires. Per-key weight is ignored in fill-first mode.'}
+              </p>
+            )}
+            <p
+              role="status"
+              style={{
+                position: 'absolute',
+                width: '1px',
+                height: '1px',
+                overflow: 'hidden',
+                clipPath: 'inset(50%)',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {reorderAnnouncement}
+            </p>
 
             <div style={{
               border: '1px solid rgba(255, 255, 255, 0.07)',
@@ -804,7 +865,7 @@ export default function ProviderConfigEditor({
               overflowY: 'auto',
             }}>
               {providerKeys && providerKeys.length > 0 ? (
-                providerKeys.map((key) => {
+                providerKeys.map((key, idx) => {
                   const isEnv = key.source === 'env';
                   const testResult = keyTestResults[key.hash];
                   const isConfirmingDelete = confirmDeleteHash === key.hash;
@@ -829,6 +890,17 @@ export default function ProviderConfigEditor({
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap', minWidth: 0 }}>
+                          {isFillFirst && (
+                            <span style={{
+                              fontSize: '0.72rem',
+                              fontWeight: 700,
+                              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                              color: idx === 0 ? '#93c5fd' : '#64748b',
+                              minWidth: '1.5rem',
+                            }}>
+                              #{idx + 1}
+                            </span>
+                          )}
                           <code style={{ fontSize: '0.86rem', color: '#f1f5f9', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', textDecoration: isDisabled ? 'line-through' : 'none' }}>
                             {key.masked}
                           </code>
@@ -907,6 +979,48 @@ export default function ProviderConfigEditor({
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                          {isFillFirst && onReorderKeys && providerKeys.length > 1 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleMoveKey(idx, -1)}
+                                disabled={operationLoading || idx === 0}
+                                aria-label={isZh ? `上移密钥 ${key.masked}` : `Move key ${key.masked} up`}
+                                title={isZh ? '上移' : 'Move up'}
+                                style={{
+                                  padding: '0.24rem 0.45rem',
+                                  borderRadius: '6px',
+                                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                                  backgroundColor: 'rgba(255, 255, 255, 0.04)',
+                                  color: '#cbd5e1',
+                                  fontSize: '0.74rem',
+                                  cursor: operationLoading || idx === 0 ? 'not-allowed' : 'pointer',
+                                  opacity: operationLoading || idx === 0 ? 0.35 : 1,
+                                }}
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleMoveKey(idx, 1)}
+                                disabled={operationLoading || idx === providerKeys.length - 1}
+                                aria-label={isZh ? `下移密钥 ${key.masked}` : `Move key ${key.masked} down`}
+                                title={isZh ? '下移' : 'Move down'}
+                                style={{
+                                  padding: '0.24rem 0.45rem',
+                                  borderRadius: '6px',
+                                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                                  backgroundColor: 'rgba(255, 255, 255, 0.04)',
+                                  color: '#cbd5e1',
+                                  fontSize: '0.74rem',
+                                  cursor: operationLoading || idx === providerKeys.length - 1 ? 'not-allowed' : 'pointer',
+                                  opacity: operationLoading || idx === providerKeys.length - 1 ? 0.35 : 1,
+                                }}
+                              >
+                                ↓
+                              </button>
+                            </>
+                          )}
                           {onUpdateKeyMeta && needsRestore && (
                             <button
                               type="button"
@@ -1071,7 +1185,10 @@ export default function ProviderConfigEditor({
                             onChange={(e) => setKeyLabelDraft(e.target.value)}
                             style={{ padding: '0.3rem 0.5rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem', minWidth: '150px' }}
                           />
-                          <label style={{ color: '#94a3b8', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                          <label
+                            title={isFillFirst ? (isZh ? '仅在加权轮询模式下生效' : 'Only applies to weighted round-robin') : undefined}
+                            style={{ color: isFillFirst ? '#64748b' : '#94a3b8', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', opacity: isFillFirst ? 0.75 : 1 }}
+                          >
                             {isZh ? '权重' : 'Wt'}
                             <input
                               type="number"
@@ -1081,6 +1198,11 @@ export default function ProviderConfigEditor({
                               onChange={(e) => setKeyWeightDraft(e.target.value)}
                               style={{ width: '56px', padding: '0.3rem 0.4rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
                             />
+                            {isFillFirst && (
+                              <span style={{ fontSize: '0.7rem' }}>
+                                {isZh ? '(仅轮询)' : '(RR only)'}
+                              </span>
+                            )}
                           </label>
                           <label style={{ color: '#94a3b8', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
                             {isZh ? '到期' : 'Exp'}
@@ -1206,6 +1328,19 @@ export default function ProviderConfigEditor({
                     onChange={(e) => setMultiplierDraft(e.target.value)}
                     style={{ width: '68px', padding: '0.3rem 0.45rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
                   />
+                </label>
+
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', color: '#cbd5e1' }}>
+                  {isZh ? 'Key 策略' : 'Key Strategy'}
+                  <select
+                    value={keyStrategyDraft}
+                    onChange={(e) => setKeyStrategyDraft(e.target.value === 'fill-first' ? 'fill-first' : 'round-robin')}
+                    className="custom-select"
+                    style={{ padding: '0.32rem 1.8rem 0.32rem 0.55rem', borderRadius: '6px', border: '1px solid rgba(255,255,255,0.12)', background: 'rgba(0,0,0,0.3)', color: '#fff', fontSize: '0.78rem' }}
+                  >
+                    <option value="round-robin" style={{ background: '#0f172a' }}>{isZh ? '加权轮询（默认）' : 'Weighted Round-Robin (Default)'}</option>
+                    <option value="fill-first" style={{ background: '#0f172a' }}>{isZh ? '优先用满（顺延）' : 'Fill-First (Ordered)'}</option>
+                  </select>
                 </label>
 
                 <button

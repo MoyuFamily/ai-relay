@@ -306,9 +306,26 @@ export function parseRetryAfterMs(headerValue: string | null | undefined, now = 
   return null;
 }
 
+function pickEarliestCooldownKey(eligibleKeys: ApiKey[]): ApiKey {
+  let earliest = eligibleKeys[0];
+  let earliestTime = cooldowns.get(earliest.hash) ?? Infinity;
+  for (let i = 1; i < eligibleKeys.length; i++) {
+    const key = eligibleKeys[i];
+    const cd = cooldowns.get(key.hash) ?? Infinity;
+    if (cd < earliestTime) {
+      earliest = key;
+      earliestTime = cd;
+    }
+  }
+  return earliest;
+}
+
 /**
- * Select the next available key using weighted round-robin with metadata
- * filtering (enabled, status, expiry) and cooldown skip.
+ * Select the next available key using the provider's configured `keyStrategy`
+ * (`'round-robin'` weighted rotation by default, or `'fill-first'` strict list
+ * order), with metadata filtering (enabled, status, expiry) and cooldown skip.
+ * In `'fill-first'` mode, per-key `weight` is ignored and traffic returns to an
+ * earlier eligible key once its cooldown expires.
  * Returns null if no eligible keys remain.
  */
 export async function selectKey(config: ProviderConfig): Promise<ApiKey | null> {
@@ -321,6 +338,16 @@ export async function selectKey(config: ProviderConfig): Promise<ApiKey | null> 
   const now = Date.now();
   const eligibleKeys = pool.keys.filter((k) => isKeyMetaEligible(metaMap[k.hash], now));
   if (eligibleKeys.length === 0) return null;
+
+  if (config.keyStrategy === 'fill-first') {
+    for (const candidate of eligibleKeys) {
+      const cooldownUntil = cooldowns.get(candidate.hash);
+      if (!cooldownUntil || now >= cooldownUntil) {
+        return candidate;
+      }
+    }
+    return pickEarliestCooldownKey(eligibleKeys);
+  }
 
   // Build weighted slot list (default weight 1, clamped 1..20)
   const slots: ApiKey[] = [];
@@ -345,15 +372,7 @@ export async function selectKey(config: ProviderConfig): Promise<ApiKey | null> 
   }
 
   // All eligible keys are on cooldown — return the eligible one with earliest expiry
-  let earliest = eligibleKeys[0];
-  let earliestTime = cooldowns.get(earliest.hash) || Infinity;
-  for (const key of eligibleKeys) {
-    const cd = cooldowns.get(key.hash) || Infinity;
-    if (cd < earliestTime) {
-      earliest = key;
-      earliestTime = cd;
-    }
-  }
+  const earliest = pickEarliestCooldownKey(eligibleKeys);
   pool.counter = (pool.counter + 1) % totalSlots;
   return earliest;
 }

@@ -324,4 +324,89 @@ describe('iteration one provider CRUD UI helpers', () => {
     expect(html).toContain('✅ 验证成功');
     expect(html).toContain('<details');
   });
+
+  it('renders key strategy selector, rank badges, and reorder buttons only when fill-first is active', () => {
+    const baseProps = {
+      lang: 'zh' as const,
+      t: {
+        btnClose: '关闭',
+        loadingConfig: '加载中',
+        btnTestingKey: '测试中...',
+        btnTestKey: '测试',
+        btnDeleteKey: '删除',
+        cancel: '取消',
+        testModelLabel: '测试模型：',
+        modelSelectorAuto: '自动 (Auto)',
+        keySourceEnv: '环境变量',
+        deleteEnvKeyTitle: '删除',
+        deleteKvKeyTitle: '删除',
+      },
+      selectedProvider: 'openai',
+      setSelectedProvider: () => undefined,
+      providerKeys: [
+        { hash: 'h1', masked: 'sk-1***1111', source: 'managed' },
+        { hash: 'h2', masked: 'sk-2***2222', source: 'managed' },
+      ],
+      providerFallbacks: null,
+      newKeyInput: '',
+      setNewKeyInput: () => undefined,
+      operationLoading: false,
+      configMessage: null,
+      setConfigMessage: () => undefined,
+      testingHash: null,
+      testingInput: false,
+      activeFallbacks: [],
+      setActiveFallbacks: () => undefined,
+      selectedFallbackToAdd: '',
+      setSelectedFallbackToAdd: () => undefined,
+      onAddKey: async () => undefined,
+      onDeleteKey: async () => undefined,
+      onTestKey: async () => undefined,
+      onTestInputKey: async () => undefined,
+      onTestAndAddKey: async () => undefined,
+      onSaveFallbacks: async () => undefined,
+      onResetFallbacks: async () => undefined,
+      setEditingCustomProvider: () => undefined,
+      setCustomProviderModalOpen: () => undefined,
+      onDeleteCustomProvider: async () => undefined,
+      onUpdateProviderSettings: async () => undefined,
+      onReorderKeys: async () => true,
+    };
+
+    const makeData = (keyStrategy?: 'round-robin' | 'fill-first') => ({
+      status: 'ok',
+      timestamp: 'now',
+      providers: [
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          keyCount: 2,
+          availableKeys: 2,
+          configured: true,
+          keyStrategy,
+          modelPrefixes: ['gpt-'],
+          models: [],
+        },
+      ],
+      usage: { requests: 0, tokens: 0, promptTokens: 0, completionTokens: 0, providers: {} },
+      quota: { daily: { used: 0, limit: 0 }, monthly: { used: 0, limit: 0 }, allowed: true, isOverride: false },
+      config: { dailyLimit: null, monthlyLimit: null, apiKeyMinLength: 20 },
+    });
+
+    const rrHtml = renderToStaticMarkup(<ProviderConfigEditor {...baseProps} data={makeData('round-robin')} />);
+    expect(rrHtml).toContain('Key 策略');
+    expect(rrHtml).toContain('value="fill-first"');
+    expect(rrHtml).not.toContain('上移密钥 sk-1***1111');
+    expect(rrHtml).not.toContain('>#1<');
+
+    const ffHtml = renderToStaticMarkup(<ProviderConfigEditor {...baseProps} data={makeData('fill-first')} />);
+    expect(ffHtml).toContain('优先用满');
+    expect(ffHtml).toContain('>#1<');
+    expect(ffHtml).toContain('>#2<');
+    expect(ffHtml).toContain('role="status"');
+    expect(ffHtml).toMatch(/disabled=""[^>]*aria-label="上移密钥 sk-1\*\*\*1111"|aria-label="上移密钥 sk-1\*\*\*1111"[^>]*disabled=""/);
+    expect(ffHtml).toMatch(/disabled=""[^>]*aria-label="下移密钥 sk-2\*\*\*2222"|aria-label="下移密钥 sk-2\*\*\*2222"[^>]*disabled=""/);
+    expect(ffHtml).toContain('aria-label="上移密钥 sk-2***2222"');
+    expect(ffHtml).toContain('aria-label="下移密钥 sk-1***1111"');
+  });
 });

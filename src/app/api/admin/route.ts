@@ -62,6 +62,7 @@ export async function GET(request: NextRequest) {
       tier: config.tier ?? 2,
       weight: config.weight ?? 1,
       priceMultiplier: config.priceMultiplier,
+      keyStrategy: config.keyStrategy ?? 'round-robin',
       modelMapping: config.modelMapping,
       modelPrefixes: config.modelPrefixes,
       models: config.models || [],

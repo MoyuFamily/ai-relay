@@ -31,6 +31,7 @@ describe('admin custom provider management API', () => {
     const saveCustomProvider = vi.fn(async () => undefined);
     vi.doMock('@/lib/admin', () => ({
       requireAdminAuth: vi.fn(() => null),
+      getCustomProviders: vi.fn(async () => ({})),
       saveCustomProvider,
       deleteCustomProvider: vi.fn(),
     }));
@@ -112,6 +113,7 @@ describe('admin custom provider management API', () => {
     expect(json.providers[0]).toMatchObject({
       id: 'custom_newapi',
       userAgent: 'Mozilla/5.0',
+      keyStrategy: 'round-robin',
     });
   });
 
@@ -119,6 +121,7 @@ describe('admin custom provider management API', () => {
     const saveCustomProvider = vi.fn(async () => undefined);
     vi.doMock('@/lib/admin', () => ({
       requireAdminAuth: vi.fn(() => null),
+      getCustomProviders: vi.fn(async () => ({})),
       saveCustomProvider,
       deleteCustomProvider: vi.fn(),
     }));
@@ -157,6 +160,7 @@ describe('admin custom provider management API', () => {
     const saveCustomProvider = vi.fn(async () => undefined);
     vi.doMock('@/lib/admin', () => ({
       requireAdminAuth: vi.fn(() => null),
+      getCustomProviders: vi.fn(async () => ({})),
       saveCustomProvider,
       deleteCustomProvider: vi.fn(),
     }));
@@ -197,5 +201,74 @@ describe('admin custom provider management API', () => {
         }),
       ],
     }));
+  });
+
+  it('validates and preserves keyStrategy across POST, PATCH, and GET /api/admin', async () => {
+    const saveCustomProvider = vi.fn(async () => undefined);
+    const setProviderOverride = vi.fn(async (_name: string, patch: unknown) => patch);
+    const getCustomProviders = vi.fn(async () => ({
+      existing_relay: { keyStrategy: 'fill-first' },
+    }));
+    vi.doMock('@/lib/admin', () => ({
+      requireAdminAuth: vi.fn(() => null),
+      getCustomProviders,
+      saveCustomProvider,
+      setProviderOverride,
+      deleteCustomProvider: vi.fn(),
+    }));
+    vi.doMock('@/lib/providers', () => ({
+      clearProvidersCache: vi.fn(),
+      getAllProviders: vi.fn(async () => ({
+        openai: {
+          name: 'openai',
+          displayName: 'OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          headerFormat: 'openai',
+          envKeyField: 'OPENAI_KEYS',
+          modelPrefixes: ['gpt-'],
+          keyStrategy: 'fill-first',
+        },
+      })),
+    }));
+
+    const { POST, PATCH } = await import('../app/api/admin/providers/route');
+
+    const badPost = await POST(req({
+      name: 'bad_strat',
+      displayName: 'Bad',
+      baseUrl: 'https://example.com/v1',
+      headerFormat: 'openai',
+      modelPrefixes: ['gpt-'],
+      keyStrategy: 'sticky',
+    }));
+    expect(badPost.status).toBe(400);
+
+    const updateWithoutStrategy = await POST(req({
+      name: 'existing_relay',
+      displayName: 'Existing Relay',
+      baseUrl: 'https://example.com/v1',
+      headerFormat: 'openai',
+      modelPrefixes: ['gpt-'],
+    }));
+    expect(updateWithoutStrategy.status).toBe(200);
+    expect(saveCustomProvider).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'existing_relay',
+      keyStrategy: 'fill-first',
+    }));
+
+    const badPatch = await PATCH(new NextRequest('http://localhost/api/admin/providers', {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer admin-test-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'openai', keyStrategy: 'invalid-mode' }),
+    }));
+    expect(badPatch.status).toBe(400);
+
+    const goodPatch = await PATCH(new NextRequest('http://localhost/api/admin/providers', {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer admin-test-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'openai', keyStrategy: 'fill-first' }),
+    }));
+    expect(goodPatch.status).toBe(200);
+    expect(setProviderOverride).toHaveBeenCalledWith('openai', { keyStrategy: 'fill-first' });
   });
 });

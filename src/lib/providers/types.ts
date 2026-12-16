@@ -4,6 +4,8 @@
 
 export type ProviderTier = 1 | 2 | 3;
 
+export type KeyPoolStrategy = 'round-robin' | 'fill-first';
+
 export type ProviderKeyStatus = 'active' | 'exhausted' | 'invalid';
 
 export interface ProviderKeyMeta {
@@ -21,6 +23,7 @@ export interface ProviderOverride {
   tier?: ProviderTier;
   weight?: number;
   priceMultiplier?: number;
+  keyStrategy?: KeyPoolStrategy;
   modelMapping?: Record<string, string>;
 }
 
@@ -46,6 +49,7 @@ export interface ProviderConfig {
   tier?: ProviderTier;             // 1 = cheap/promo/free, 2 = regular (default), 3 = official/backup
   weight?: number;                 // Relative load weight within the same tier (default 1)
   priceMultiplier?: number;        // Relative price multiplier vs official (e.g. 0.2 = 20%, 1.0 = official)
+  keyStrategy?: KeyPoolStrategy;   // Key selection strategy: 'round-robin' (default, weighted) | 'fill-first'
 }
 
 /**
