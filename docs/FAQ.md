@@ -109,6 +109,7 @@
 ### Tier 1 / 2 / 3 分层路由、`provider/model` 点名与 402/401 自动摘除是如何工作的？
 
 - **自动同模型池与 Tier 分层**：当你配置了多家支持同一模型（如 `claude-sonnet-5-5`）的中转站时，可在后台为站点设置 `Tier 1`（优先消费，如公益/低价站）、`Tier 2`（常规主力）与 `Tier 3`（兜底保障，如官方 Key）。请求会按 **优先级规则 → Tier 1 → Tier 2 → Tier 3** 顺序路由，同层多站按 `weight` 加权轮询；一旦前序站点失败或密钥耗尽，自动无缝切到下一站点并累计到概览页的「自动兜底救回」统计。
+- **多 Key 选择策略（加权轮询 vs `fill-first` 优先用满）**：每个 Provider 默认使用 `round-robin`（按单 Key 权重轮询）。若希望在多轮对话中尽量命中同一个上游账号的 Prompt Caching，可在后台该站点配置页或 `PATCH /api/admin/providers` 中将 `keyStrategy` 设为 `fill-first`：系统会严格按 Key 列表顺序使用第一个可用密钥（忽略单 Key 权重，支持通过 `↑`/`↓` 或 `PUT /api/admin/providers/:provider/keys` 调整顺序），冷却、耗尽或失效时自动顺延，**冷却到期后立即切回靠前的密钥**。在 Cloudflare Workers 上，稳态时多 isolate 会自然收敛到同一个首 Key；但 `429`/`5xx` 冷却仅存于各自 isolate 内存（不写 KV），因此不同 isolate 发生限流或切回的时刻可能略有错峰（`402`/`401` 摘除与顺序变更则会持久化并随缓存 TTL 与 KV 最终一致性同步）。
 - **显式固定路由（绕过自动选路）**：自定义中转站支持 `site_a/claude-sonnet-5-5`，内置与自定义站点均支持 `openai::gpt-6-luna` 语法，强制指定发往某个站点（不会破坏 OpenRouter 的 `openai/...` 前缀）。
 - **智能错误分诊**：
   - `429`：优先遵守上游 `Retry-After` 响应头，否则按单 Key 指数退避冷却（`30s → 120s → 600s`）；若错误体明确提示额度/余额耗尽，直接标记为 `exhausted`。

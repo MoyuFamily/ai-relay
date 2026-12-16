@@ -43,5 +43,5 @@ AI Relay 在不引入外部重型中间件的前提下，针对不同部署平�
 ## 3. 跨平台平滑迁移（备份与恢复）
 
 无论使用哪种部署形态，都可以在 `/admin` 后台的 **辅助工具 (Tools)** 页面执行：
-1. **配置备份导出 / 导入**（`/api/admin/backup`）：完整迁移自定义 Provider、站点覆盖属性（`admin:provider_overrides`：`enabled` / `tier` / `weight` / `priceMultiplier` / `modelMapping`）、API Key 池与单 Key 元数据（`admin:key_meta:{provider}`：`label` / `enabled` / `weight` / `expiresAt` / `status`）、模型别名、优先级规则、Fallback 链、配额与 Webhook 配置。自动兜底统计（`stats:failover:*`）同样复用统一 KV 抽象，四套存储后端均无需额外 DDL 迁移。
+1. **配置备份导出 / 导入**（`/api/admin/backup`）：完整迁移自定义 Provider、站点覆盖属性（`admin:provider_overrides`：`enabled` / `tier` / `weight` / `priceMultiplier` / `keyStrategy` / `modelMapping`）、API Key 池与单 Key 元数据（`admin:key_meta:{provider}`：`label` / `enabled` / `weight` / `expiresAt` / `status`）、模型别名、优先级规则、Fallback 链、配额与 Webhook 配置。自动兜底统计（`stats:failover:*`）同样复用统一 KV 抽象，四套存储后端均无需额外 DDL 迁移。
 2. **统计数据导出 / 导入**（`/api/admin/backup/stats`）：导出历史每日用量、Provider 维度明细、日报与错误统计；导入时不仅写入当前 KV 后端，在 Cloudflare D1 或自部署 PostgreSQL 模式下还会自动同步回填关系型 `daily_usage` 表，保证趋势图表无缝衔接。

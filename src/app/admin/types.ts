@@ -41,6 +41,7 @@ export interface ProviderInfo {
   tier?: 1 | 2 | 3;
   weight?: number;
   priceMultiplier?: number;
+  keyStrategy?: 'round-robin' | 'fill-first';
   modelMapping?: Record<string, string>;
   modelPrefixes: string[];
   models?: Array<{

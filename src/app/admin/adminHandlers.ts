@@ -705,6 +705,7 @@ export function useAdminHandlers(apiKey: string, t: any) {
       tier?: 1 | 2 | 3;
       weight?: number;
       priceMultiplier?: number;
+      keyStrategy?: 'round-robin' | 'fill-first';
       modelMapping?: Record<string, string>;
     }
   ) => {
@@ -774,6 +775,40 @@ export function useAdminHandlers(apiKey: string, t: any) {
     }
   }, [apiKey, selectedProvider, fetchProviderConfig, fetchData, showToast]);
 
+  const handleReorderKeys = useCallback(async (
+    providerId: string,
+    order: string[]
+  ): Promise<boolean> => {
+    setOperationLoading(true);
+    try {
+      const res = await fetch(adminApiUrl(`/api/admin/providers/${providerId}/keys`), {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({ order }),
+      });
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(resData.error?.message || 'Failed to reorder keys');
+      }
+      if (selectedProvider === providerId) {
+        await fetchProviderConfig(providerId);
+      }
+      await fetchData(true);
+      showToast('Key order updated', 'success');
+      return true;
+    } catch (e: any) {
+      const errMsg = e?.message || 'Failed to reorder keys';
+      setConfigMessage({ text: errMsg, type: 'error' });
+      showToast(errMsg, 'error', 5000);
+      return false;
+    } finally {
+      setOperationLoading(false);
+    }
+  }, [apiKey, selectedProvider, fetchProviderConfig, fetchData, showToast]);
+
   return {
     // Core state
     data, setData,
@@ -817,5 +852,6 @@ export function useAdminHandlers(apiKey: string, t: any) {
     handleRefreshBalances,
     handleUpdateProviderSettings,
     handleUpdateKeyMeta,
+    handleReorderKeys,
   };
 }

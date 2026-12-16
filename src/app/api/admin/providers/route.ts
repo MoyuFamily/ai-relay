@@ -4,12 +4,16 @@
 // ============================================================
 
 import { NextRequest } from 'next/server';
-import { requireAdminAuth, saveCustomProvider, deleteCustomProvider, setProviderOverride } from '@/lib/admin';
-import { clearProvidersCache, getAllProviders, type ProviderOverride } from '@/lib/providers';
+import { requireAdminAuth, getCustomProviders, saveCustomProvider, deleteCustomProvider, setProviderOverride } from '@/lib/admin';
+import { clearProvidersCache, getAllProviders, type KeyPoolStrategy, type ProviderOverride } from '@/lib/providers';
 import { inferModelMetadata } from '@/lib/providers/model-metadata';
 import { isAllowedProviderBaseUrl } from '@/lib/providers/url-validation';
 
 export const runtime = 'nodejs';
+
+function isValidKeyPoolStrategy(value: unknown): value is KeyPoolStrategy {
+  return value === 'round-robin' || value === 'fill-first';
+}
 
 /**
  * POST /api/admin/providers
@@ -61,6 +65,12 @@ export async function POST(request: NextRequest) {
       { status: 400 }
     );
   }
+  if (body.keyStrategy !== undefined && !isValidKeyPoolStrategy(body.keyStrategy)) {
+    return Response.json(
+      { error: { message: 'Invalid keyStrategy. Must be "round-robin" or "fill-first".', code: 400 } },
+      { status: 400 }
+    );
+  }
 
   const normalizedModels = Array.isArray(models)
     ? models
@@ -77,6 +87,16 @@ export async function POST(request: NextRequest) {
         )
       : undefined;
 
+  let resolvedKeyStrategy: KeyPoolStrategy | undefined;
+  if (isValidKeyPoolStrategy(body.keyStrategy)) {
+    resolvedKeyStrategy = body.keyStrategy;
+  } else {
+    const existingCustom = await getCustomProviders(true).catch(() => ({} as Record<string, { keyStrategy?: unknown }>));
+    if (isValidKeyPoolStrategy(existingCustom[name]?.keyStrategy)) {
+      resolvedKeyStrategy = existingCustom[name].keyStrategy;
+    }
+  }
+
   const providerConfig = {
     name,
     displayName,
@@ -92,6 +112,7 @@ export async function POST(request: NextRequest) {
     ...(body.tier === 1 || body.tier === 2 || body.tier === 3 ? { tier: body.tier as 1 | 2 | 3 } : {}),
     ...(typeof body.weight === 'number' && Number.isFinite(body.weight) && body.weight > 0 ? { weight: Math.min(100, Math.max(1, Math.round(body.weight))) } : {}),
     ...(typeof body.priceMultiplier === 'number' && Number.isFinite(body.priceMultiplier) && body.priceMultiplier >= 0 ? { priceMultiplier: Number(body.priceMultiplier.toFixed(4)) } : {}),
+    ...(resolvedKeyStrategy ? { keyStrategy: resolvedKeyStrategy } : {}),
     isCustom: true,
   };
 
@@ -109,7 +130,7 @@ export async function POST(request: NextRequest) {
 
 /**
  * PATCH /api/admin/providers
- * Update multi-relay routing attributes (enabled, tier, weight, priceMultiplier, modelMapping)
+ * Update multi-relay routing attributes (enabled, tier, weight, priceMultiplier, keyStrategy, modelMapping)
  * on any provider (built-in or custom).
  */
 export async function PATCH(request: NextRequest) {
@@ -150,6 +171,15 @@ export async function PATCH(request: NextRequest) {
   }
   if (typeof body.priceMultiplier === 'number' && Number.isFinite(body.priceMultiplier) && body.priceMultiplier >= 0) {
     patch.priceMultiplier = Number(body.priceMultiplier.toFixed(4));
+  }
+  if (body.keyStrategy !== undefined) {
+    if (!isValidKeyPoolStrategy(body.keyStrategy)) {
+      return Response.json(
+        { error: { message: 'Invalid keyStrategy. Must be "round-robin" or "fill-first".', code: 400 } },
+        { status: 400 }
+      );
+    }
+    patch.keyStrategy = body.keyStrategy;
   }
   if (body.modelMapping && typeof body.modelMapping === 'object' && !Array.isArray(body.modelMapping)) {
     const cleaned: Record<string, string> = {};

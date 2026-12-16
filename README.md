@@ -147,7 +147,7 @@ claude
 
 - **Personal Multi-Relay Hub**: Aggregate official APIs and third-party NewAPI / OneAPI relays into one unified endpoint with Tier 1→2→3 cost-priority routing, automatic same-model pools, explicit `provider/model` pinning, and unified balance probing.
 - **Tri-Protocol Engine (OpenAI + Claude + Gemini Native)**: Seamless cross-protocol translation across `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1beta/models/{model}:streamGenerateContent` — built for **Claude Code (`cc`)**, **Codex**, and **Antigravity (`agy`)**.
-- **Built for Reliability**: Multi-key weighted rotation, `429` exponential cooldown / `Retry-After`, automatic `402`/`401` key quarantine + Webhook alerts, cycle-safe failover chains, and full visual Admin Console with 1-click backup/migration.
+- **Built for Reliability**: Multi-key weighted rotation or optional per-provider `fill-first` ordering (for prompt cache reuse, see [docs/AGENT-OPS.md](docs/AGENT-OPS.md)), `429` exponential cooldown / `Retry-After`, automatic `402`/`401` key quarantine + Webhook alerts, cycle-safe failover chains, and full visual Admin Console with 1-click backup/migration.
 
 <div align="center">
 <a href="https://airelay.moyuday.com/demo">

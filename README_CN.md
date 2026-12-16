@@ -147,7 +147,7 @@ claude
 
 - **个人多中转 Key 聚合管家**：统一收纳官方 API 与多家第三方 NewAPI / OneAPI 中转站，支持 Tier 1→2→3 成本分层路由、自动同模型池故障转移、`provider/model` 显式点名与跨站余额探测。
 - **三协议互通（OpenAI + Claude + Gemini Native）**：完整支持 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 与 `/v1beta/models/{model}:streamGenerateContent`，专为本地 **Claude Code (`cc`)**、**Codex** 与 **Antigravity (`agy`)** 打造。
-- **高可用智能容灾**：多 Key 权重轮换、`429` 指数退避与 `Retry-After`、`402`/`401` 自动摘除与 Webhook 告警、可视 `modelMapping` 映射与完整后台管理控制台。
+- **高可用智能容灾**：多 Key 权重轮换或可选单站点 `fill-first` 优先用满策略（利于复用 Prompt Caching，支持调序）、`429` 指数退避与 `Retry-After`、`402`/`401` 自动摘除与 Webhook 告警、可视 `modelMapping` 映射与完整后台管理控制台。
 
 <div align="center">
 <a href="https://airelay.moyuday.com/demo">

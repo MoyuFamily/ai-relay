@@ -43,6 +43,7 @@ interface KeysTabProps {
       tier?: 1 | 2 | 3;
       weight?: number;
       priceMultiplier?: number;
+      keyStrategy?: 'round-robin' | 'fill-first';
       modelMapping?: Record<string, string>;
     }
   ) => Promise<void>;
@@ -59,6 +60,7 @@ interface KeysTabProps {
       restore?: boolean;
     }
   ) => Promise<void>;
+  onReorderKeys?: (providerId: string, order: string[]) => Promise<boolean | void>;
   providerFallbacks: {
     current: string[];
     staticDefault: string | null;
@@ -143,6 +145,7 @@ export default function KeysTab(props: KeysTabProps) {
     onRefreshBalances,
     onUpdateProviderSettings,
     onUpdateKeyMeta,
+    onReorderKeys,
     apiKey,
   } = props;
 
@@ -366,6 +369,7 @@ export default function KeysTab(props: KeysTabProps) {
           onDeleteCustomProvider={onDeleteCustomProvider}
           onUpdateProviderSettings={onUpdateProviderSettings}
           onUpdateKeyMeta={onUpdateKeyMeta}
+          onReorderKeys={onReorderKeys}
           providerBalance={selectedProvider ? providerBalances[selectedProvider] : undefined}
           onRefreshBalance={onRefreshBalances && selectedProvider ? () => onRefreshBalances(selectedProvider, true) : undefined}
           apiKey={apiKey}

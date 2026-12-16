@@ -117,7 +117,9 @@ ai-relay/
 2. **多中转站选路优先级**：
    - 显式固定路由（`provider/model` 或 `provider::model`，绕过池选路且不破坏 OpenRouter 前缀）→ 优先级规则（`PriorityRule`）→ 智能路由策略（开启时按延迟/成本/可用性评分）→ 自动同模型池（按 `tier` 升序 `1 → 2 → 3` 分层，同层按 `weight` 加权轮询，自动跳过 `enabled === false` 站点）。
 3. **Key 池生命周期与智能分诊 (`key-pool.ts`)**：
-   - 内存池与单 Key 元数据（`label`、`enabled`、`weight`、`expiresAt`、`status`）均挂载于 `globalThis`，跳过禁用、过期、已耗尽或失效密钥，按 `weight` 分配权重，每 30 秒通过版本号轻量校验同步。
+   - 内存池与单 Key 元数据（`label`、`enabled`、`weight`、`expiresAt`、`status`）均挂载于 `globalThis`，跳过禁用、过期、已耗尽或失效密钥，每 30 秒通过版本号轻量校验同步（`keyPoolVersionCheckTtlMs` 可配）。
+   - **选 Key 策略（`ProviderConfig.keyStrategy` / `ProviderOverride.keyStrategy`）**：默认 `round-robin`（按单 Key `weight` 加权轮询）；可选 `fill-first`（**严格按列表顺序**持续选用第一个未冷却的可用 Key，忽略单 Key `weight`，适合提升多轮对话 Prompt Caching 命中率，可通过 `PUT /api/admin/providers/:provider/keys` 或后台 `↑`/`↓` 调序）。`fill-first` 为**非粘滞**语义：靠前 Key 冷却到期或手动恢复后，下一次请求立即切回；若全部可用 Key 均在冷却中，则选择最早到期的 Key。
+   - **Cloudflare Workers 多 isolate 行为**：单 isolate 内共享 `globalThis`；稳态下 `fill-first` 不依赖轮询计数器，多 isolate 天然收敛到同一个首 Key。`cooldowns` 与连续 `429` 计数仅存内存不落库，跨 isolate 冷却与切回时刻各自独立（新 isolate 会在首次失败后本地记冷却并顺延）；而 `exhausted`/`invalid`（`admin:key_meta:*`）、`keyStrategy`（`admin:provider_overrides`）与 Key 顺序（`admin:keys:*`）会持久化并受本地缓存 TTL 与 CF KV 最终一致性约束。注意 `429` 熔断器仍为 Provider 级（连续 5 次 `429` 熔断 2 分钟），并发突发集中打到刚限流的首 Key 时可能提前触发整站熔断。
    - **错误分诊**：`429` 优先遵守 `Retry-After` 响应头，否则按单 Key 指数退避冷却（`30s → 120s → 600s`）；`402` 或错误体包含额度耗尽字样立即标记 `exhausted` 并移出轮换；`401` 立即标记 `invalid` 并移出轮换；两者均异步持久化并通过去重 Webhook 告警；`5xx` 释放 Socket 并冷却轮换。
    - 当上游因默认 SDK UA 返回 HTML 拦截页时，自动切换浏览器兼容 User-Agent 重试一次。
 4. **跨中转站自动故障转移与兜底统计**：

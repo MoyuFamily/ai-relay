@@ -1251,7 +1251,7 @@ export async function deleteCustomProvider(name: string): Promise<void> {
   }
 }
 
-// ── Provider Overrides (enabled, tier, weight, priceMultiplier, modelMapping) ──
+// ── Provider Overrides (enabled, tier, weight, priceMultiplier, keyStrategy, modelMapping) ──
 
 function normalizeProviderOverride(raw: unknown): ProviderOverride {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -1264,6 +1264,9 @@ function normalizeProviderOverride(raw: unknown): ProviderOverride {
   }
   if (typeof obj.priceMultiplier === 'number' && Number.isFinite(obj.priceMultiplier) && obj.priceMultiplier >= 0) {
     out.priceMultiplier = Number(obj.priceMultiplier.toFixed(4));
+  }
+  if (obj.keyStrategy === 'round-robin' || obj.keyStrategy === 'fill-first') {
+    out.keyStrategy = obj.keyStrategy;
   }
   if (obj.modelMapping && typeof obj.modelMapping === 'object' && !Array.isArray(obj.modelMapping)) {
     const cleaned: Record<string, string> = {};
@@ -1623,6 +1626,7 @@ function validateCustomProviders(customProviders: any): Record<string, ProviderC
       ...(val.tier === 1 || val.tier === 2 || val.tier === 3 ? { tier: val.tier } : {}),
       ...(typeof val.weight === 'number' && Number.isFinite(val.weight) && val.weight > 0 ? { weight: val.weight } : {}),
       ...(typeof val.priceMultiplier === 'number' && Number.isFinite(val.priceMultiplier) && val.priceMultiplier >= 0 ? { priceMultiplier: val.priceMultiplier } : {}),
+      ...(val.keyStrategy === 'round-robin' || val.keyStrategy === 'fill-first' ? { keyStrategy: val.keyStrategy } : {}),
       isCustom: true,
     };
     validated[val.name] = config;

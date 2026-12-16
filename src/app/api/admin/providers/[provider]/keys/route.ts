@@ -1,6 +1,6 @@
 // ============================================================
 // AI API Relay — Admin: Provider API Key Management
-// GET/POST/DELETE /api/admin/providers/:provider/keys
+// GET/POST/PUT/PATCH/DELETE /api/admin/providers/:provider/keys
 // ============================================================
 
 import { NextRequest } from 'next/server';
@@ -223,6 +223,122 @@ export async function POST(request: NextRequest, { params }: { params: Params })
         : `${addedKeys.length} keys added`,
     added: current.length > initialCount,
     results,
+  });
+}
+
+/**
+ * PUT /api/admin/providers/:provider/keys
+ *
+ * Reorder API keys for a provider (used by strict `fill-first` selection).
+ * Body: { order: ["<hash1>", "<hash2>", ...] }
+ * Must contain the exact set of current key hashes with no duplicates or omissions.
+ */
+export async function PUT(request: NextRequest, { params }: { params: Params }) {
+  const authErr = await requireAdminAuth(request);
+  if (authErr) return authErr;
+
+  const { provider } = await params;
+  const allProviders = await getAllProviders(true);
+  const config = allProviders[provider];
+  if (!config) {
+    return Response.json(
+      { error: { message: `Unknown provider: ${provider}`, code: 404 } },
+      { status: 404 }
+    );
+  }
+
+  let body: { order?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json(
+      { error: { message: 'Invalid JSON body', code: 400 } },
+      { status: 400 }
+    );
+  }
+
+  if (!Array.isArray(body.order) || !body.order.every((item) => typeof item === 'string' && item.trim().length > 0)) {
+    return Response.json(
+      { error: { message: 'Provide body.order as an array of non-empty key hashes', code: 400 } },
+      { status: 400 }
+    );
+  }
+  const normalizedOrder = body.order.map((item) => item.trim());
+
+  const envKeys = config.envKeyField
+    ? (process.env[config.envKeyField] || '').split(',').map((k) => k.trim()).filter(Boolean)
+    : [];
+  const existing = await getManagedKeys(provider, true).catch(() => null);
+  const current = existing ? [...existing] : [...envKeys];
+
+  const byHash = new Map<string, string>();
+  for (const key of current) {
+    const hash = hashKey(key);
+    if (byHash.has(hash)) {
+      return Response.json(
+        { error: { message: 'Cannot safely reorder keys because duplicate key entries exist', code: 409 } },
+        { status: 409 }
+      );
+    }
+    byHash.set(hash, key);
+  }
+
+  if (normalizedOrder.length !== current.length) {
+    return Response.json(
+      { error: { message: `body.order must include all ${current.length} current key hashes`, code: 400 } },
+      { status: 400 }
+    );
+  }
+
+  const seen = new Set<string>();
+  const reordered: string[] = [];
+  for (const hash of normalizedOrder) {
+    if (seen.has(hash)) {
+      return Response.json(
+        { error: { message: `Duplicate key hash in body.order: ${hash}`, code: 400 } },
+        { status: 400 }
+      );
+    }
+    const rawKey = byHash.get(hash);
+    if (!rawKey) {
+      return Response.json(
+        { error: { message: `Unknown key hash in body.order: ${hash}`, code: 400 } },
+        { status: 400 }
+      );
+    }
+    seen.add(hash);
+    reordered.push(rawKey);
+  }
+
+  const unchanged = reordered.every((key, idx) => key === current[idx]);
+  if (!unchanged) {
+    try {
+      await setManagedKeys(provider, reordered);
+      updateMemoryKeyPool(provider, reordered);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const isStorageUnavailable = /KV storage not configured/i.test(message);
+      return Response.json(
+        {
+          error: {
+            message: isStorageUnavailable
+              ? 'Persistent storage is not configured. On Vercel, attach Upstash for Redis in Storage and Redeploy; on Cloudflare, bind KV; on self-hosted, ensure RELAY_DATA_DIR is writable or set DATABASE_URL.'
+              : message,
+            type: isStorageUnavailable ? 'storage_not_configured' : 'server_error',
+            code: isStorageUnavailable ? 503 : 500,
+          },
+        },
+        { status: isStorageUnavailable ? 503 : 500 }
+      );
+    }
+  }
+
+  return Response.json({
+    success: true,
+    provider,
+    source: existing || !unchanged ? 'managed' : 'env',
+    count: reordered.length,
+    order: normalizedOrder,
   });
 }
 
