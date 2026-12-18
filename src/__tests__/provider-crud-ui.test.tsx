@@ -229,6 +229,11 @@ describe('iteration one provider CRUD UI helpers', () => {
     expect(html).toContain('value="claude-sonnet-4-6"');
     expect(html).toContain('flex-shrink: 0;');
     expect(html).toContain('overflow: clip;');
+    // Model rows must flow directly inside the single modal scroller without a nested scroll trap
+    const modelsItemsTag = html.match(/<div data-section="provider-models-items"[^>]*>/)?.[0] || '';
+    expect(modelsItemsTag).toBeTruthy();
+    expect(modelsItemsTag).not.toContain('overflow-y:auto');
+    expect(modelsItemsTag).not.toContain('overscroll-behavior:contain');
   });
 
   it('detects Cherry Studio and NewAPI JSON smart pastes without false positives on raw keys', () => {
