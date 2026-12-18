@@ -151,6 +151,86 @@ describe('iteration one provider CRUD UI helpers', () => {
     expect(html).not.toContain('输出价格');
   });
 
+  it('renders models list outside Advanced Settings details when editing a provider and guards details against flex clipping', () => {
+    const html = renderToStaticMarkup(
+      <CustomProviderModal
+        data={{
+          status: 'ok',
+          timestamp: 'now',
+          providers: [
+            {
+              id: 'my_relay',
+              name: 'My Relay',
+              keyCount: 1,
+              availableKeys: 1,
+              configured: true,
+              isCustom: true,
+              baseUrl: 'https://relay.example.com/v1',
+              headerFormat: 'openai',
+              modelPrefixes: ['gpt-', 'claude-'],
+              models: [
+                { id: 'gpt-5.4', displayName: 'GPT-5.4', contextWindow: 400000 },
+                { id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', contextWindow: 200000 },
+              ],
+            },
+          ],
+          usage: { requests: 0, tokens: 0, promptTokens: 0, completionTokens: 0, providers: {} },
+          quota: { daily: { used: 0, limit: 0 }, monthly: { used: 0, limit: 0 }, allowed: true, isOverride: false },
+          config: { dailyLimit: null, monthlyLimit: null, apiKeyMinLength: 20 },
+        }}
+        lang="zh"
+        t={{
+          addCustomProvider: '添加供应商',
+          editCustomProvider: '✏️ 编辑服务商',
+          providerId: '供应商 ID',
+          displayName: '显示名称',
+          baseUrl: 'Base URL',
+          headerFormat: '认证格式',
+          modelPrefixes: '模型前缀',
+          modelsList: '模型列表:',
+          fetchModels: '从供应商拉取',
+          fetchingModels: '拉取中...',
+          fetchedProviderModels: '供应商支持的模型',
+          addAllFetchedModels: '一键添加全部',
+          addModel: '添加模型',
+          modelId: '模型 ID',
+          removeModel: '删除模型',
+          cancel: '取消',
+          saveProvider: '保存供应商',
+        }}
+        customProviderModalOpen
+        setCustomProviderModalOpen={() => undefined}
+        editingCustomProvider={{
+          id: 'my_relay',
+          name: 'My Relay',
+          baseUrl: 'https://relay.example.com/v1',
+          headerFormat: 'openai',
+          modelPrefixes: ['gpt-', 'claude-'],
+          models: [
+            { id: 'gpt-5.4', displayName: 'GPT-5.4', contextWindow: 400000 },
+            { id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', contextWindow: 200000 },
+          ],
+          keyCount: 1,
+        }}
+        setEditingCustomProvider={() => undefined}
+        onSaveCustomProvider={async () => undefined}
+        onTestCustomProvider={async () => ({ success: true })}
+        onFetchProviderModels={async () => ({ models: [] })}
+        providerKeys={[{ hash: 'abc12345', masked: 'sk-1***9999', source: 'managed' }]}
+      />
+    );
+
+    const modelsSectionIndex = html.indexOf('data-section="provider-models-list"');
+    const detailsIndex = html.indexOf('<details class="provider-advanced-details"');
+    expect(modelsSectionIndex).toBeGreaterThan(-1);
+    expect(detailsIndex).toBeGreaterThan(-1);
+    expect(modelsSectionIndex).toBeLessThan(detailsIndex);
+    expect(html).toContain('value="gpt-5.4"');
+    expect(html).toContain('value="claude-sonnet-4-6"');
+    expect(html).toContain('flex-shrink: 0;');
+    expect(html).toContain('overflow: clip;');
+  });
+
   it('detects Cherry Studio and NewAPI JSON smart pastes without false positives on raw keys', () => {
     expect(detectSmartPaste('cherrystudio://providers/api-keys?v=1&data=abc')).toBe('cherrystudio');
     expect(detectSmartPaste('{"url":"https://relay.example.com","key":"sk-12345678901234567890"}')).toBe('newapi-json');
