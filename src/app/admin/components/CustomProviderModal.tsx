@@ -1064,7 +1064,6 @@ export default function CustomProviderModal({
             gap: '0.35rem',
             maxHeight: '140px',
             overflowY: 'auto',
-            overscrollBehavior: 'contain',
             paddingRight: '0.15rem',
           }}>
             {fetchedProviderModels.map((model) => {
@@ -1113,16 +1112,14 @@ export default function CustomProviderModal({
       )}
 
       {formModels.length > 0 ? (
-        <div style={{
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '0.5rem',
-          maxHeight: showModelsInMain ? '300px' : '240px',
-          overflowY: 'auto',
-          overscrollBehavior: 'contain',
-          scrollbarGutter: 'stable',
-          paddingRight: '0.2rem',
-        }}>
+        <div
+          data-section="provider-models-items"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.5rem',
+          }}
+        >
           {formModels.map((model, index) => {
             const preview = model.id ? inferModelMetadata(model.id, model) : null;
             return (
@@ -1216,8 +1213,13 @@ export default function CustomProviderModal({
           max-width: min(640px, calc(100vw - 1.5rem));
           width: 100%;
           max-height: 92vh;
+          max-height: 92dvh;
           overflow: visible;
           margin: auto;
+        }
+        .provider-wizard-panel {
+          max-height: 88vh;
+          max-height: 88dvh;
         }
         dialog.provider-wizard-dialog:modal {
           overscroll-behavior: contain;
@@ -1280,10 +1282,9 @@ export default function CustomProviderModal({
         {...({ closedby: 'any' } as any)}
       >
         <div
-          className="glass-panel"
+          className="glass-panel provider-wizard-panel"
           style={{
             width: '100%',
-            maxHeight: '88vh',
             overflow: 'hidden',
             background: 'rgba(15, 23, 42, 0.95)',
             border: '1px solid rgba(255, 255, 255, 0.12)',
@@ -1475,19 +1476,23 @@ export default function CustomProviderModal({
               </div>
             </div>
           ) : (
-            <form onSubmit={handleFormSubmit} noValidate style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem', minHeight: 0, flex: 1 }}>
-              <div style={{
-                flex: 1,
-                minHeight: 0,
-                overflowY: 'auto',
-                overscrollBehavior: 'contain',
-                scrollbarGutter: 'stable',
-                touchAction: 'pan-y',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '0.8rem',
-                paddingRight: '0.15rem',
-              }}>
+            <form onSubmit={handleFormSubmit} noValidate style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem', minHeight: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+              <div
+                data-section="provider-modal-scroll"
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  overflowY: 'auto',
+                  overscrollBehavior: 'contain',
+                  scrollbarGutter: 'stable',
+                  touchAction: 'pan-y',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.8rem',
+                  paddingRight: '0.15rem',
+                  paddingBottom: '0.5rem',
+                }}
+              >
               {/* Step 1: Compact Categorized Provider Picker (Add mode only) */}
               {!editingCustomProvider && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flexShrink: 0 }}>
@@ -2210,7 +2215,7 @@ export default function CustomProviderModal({
                 alignItems: 'center',
                 gap: '0.65rem',
                 borderTop: '1px solid rgba(255, 255, 255, 0.08)',
-                paddingTop: '0.8rem',
+                padding: '0.8rem 2px 2px',
                 flexShrink: 0,
                 flexWrap: 'wrap',
               }}>
