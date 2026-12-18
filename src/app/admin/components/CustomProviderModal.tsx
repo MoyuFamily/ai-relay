@@ -104,22 +104,30 @@ export default function CustomProviderModal({
   const [importingLink, setImportingLink] = useState(false);
 
   // Form states
-  const [formId, setFormId] = useState('');
-  const [idTouchedManually, setIdTouchedManually] = useState(false);
-  const [nameTouchedManually, setNameTouchedManually] = useState(false);
-  const [formDisplayName, setFormDisplayName] = useState('');
-  const [formBaseUrl, setFormBaseUrl] = useState('');
-  const [formHeaderFormat, setFormHeaderFormat] = useState<'openai' | 'anthropic' | 'azure'>('openai');
-  const [formModelPrefixes, setFormModelPrefixes] = useState('');
-  const [formUserAgent, setFormUserAgent] = useState('');
-  const [formModels, setFormModels] = useState<any[]>([]);
-  const [selectedTemplateId, setSelectedTemplateId] = useState('openai');
-  const [apiKeyValue, setApiKeyValue] = useState('');
+  const [formId, setFormId] = useState<string>(() => editingCustomProvider?.id || editingCustomProvider?.name || '');
+  const [idTouchedManually, setIdTouchedManually] = useState<boolean>(() => Boolean(editingCustomProvider));
+  const [nameTouchedManually, setNameTouchedManually] = useState<boolean>(() => Boolean(editingCustomProvider));
+  const [formDisplayName, setFormDisplayName] = useState<string>(
+    () => editingCustomProvider?.displayName || editingCustomProvider?.name || ''
+  );
+  const [formBaseUrl, setFormBaseUrl] = useState<string>(() => editingCustomProvider?.baseUrl || '');
+  const [formHeaderFormat, setFormHeaderFormat] = useState<'openai' | 'anthropic' | 'azure'>(
+    () => editingCustomProvider?.headerFormat || 'openai'
+  );
+  const [formModelPrefixes, setFormModelPrefixes] = useState<string>(
+    () => (editingCustomProvider?.modelPrefixes || []).join(', ')
+  );
+  const [formUserAgent, setFormUserAgent] = useState<string>(() => editingCustomProvider?.userAgent || '');
+  const [formModels, setFormModels] = useState<any[]>(() => editingCustomProvider?.models || []);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(() => (editingCustomProvider ? 'custom' : 'openai'));
+  const [apiKeyValue, setApiKeyValue] = useState<string>(() => (isImportDraft ? (editingCustomProvider?.apiKey || '') : ''));
   const [showApiKey, setShowApiKey] = useState(false);
   const [selectedKeyHash, setSelectedKeyHash] = useState('');
   const [useExistingKey, setUseExistingKey] = useState(false);
-  const [testModelId, setTestModelId] = useState('');
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [testModelId, setTestModelId] = useState<string>(
+    () => pickBestTestModel(editingCustomProvider?.models || []) || ''
+  );
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => isEditingExisting);
   const [saving, setSaving] = useState(false);
   const [canForceSaveAfterTestFail, setCanForceSaveAfterTestFail] = useState(false);
   const [formError, setFormError] = useState('');
@@ -160,6 +168,11 @@ export default function CustomProviderModal({
 
   const needsBaseUrlInMain = isEditingExisting || isImportDraft || Boolean(selectedTemplate.requiresBaseUrl);
   const needsDisplayNameInMain = isEditingExisting || isImportDraft || Boolean(selectedTemplate.isCustom);
+  const showModelsInMain =
+    isEditingExisting ||
+    isImportDraft ||
+    (!isAddingKeyOnlyToBuiltIn &&
+      (Boolean(selectedTemplate.isCustom) || formModels.length > 0 || fetchedProviderModels.length > 0));
   const isOllama = selectedTemplate.id === 'ollama' || selectedTemplate.keyOptional;
 
   const closeModal = () => {
@@ -220,12 +233,6 @@ export default function CustomProviderModal({
       setNameTouchedManually(true);
       setAdvancedOpen(isEditingExisting);
 
-      const hasExistingKeys = !isImportDraft && !!(providerKeys && providerKeys.length > 0);
-      setUseExistingKey(hasExistingKeys);
-      if (hasExistingKeys) {
-        setSelectedKeyHash(providerKeys[0].hash);
-      }
-
       const existingModels = editingCustomProvider.models || [];
       setTestModelId(pickBestTestModel(existingModels) || '');
     } else if (initialTemplateId === '__import__') {
@@ -260,7 +267,21 @@ export default function CustomProviderModal({
       setFetchedProviderModels([]);
       setAdvancedOpen(false);
     }
-  }, [editingCustomProvider, customProviderModalOpen, providerKeys, isImportDraft, isEditingExisting, initialTemplateId]);
+  }, [editingCustomProvider, customProviderModalOpen, isImportDraft, isEditingExisting, initialTemplateId]);
+
+  // Sync existing key selector separately so background providerKeys refreshes do not reset form edits
+  useEffect(() => {
+    if (!customProviderModalOpen || !isEditingExisting) return;
+    if (providerKeys && providerKeys.length > 0) {
+      setUseExistingKey((prev) => (apiKeyValue.trim() ? prev : true));
+      setSelectedKeyHash((prev) =>
+        prev && providerKeys.some((k) => k.hash === prev) ? prev : providerKeys[0].hash
+      );
+    } else {
+      setUseExistingKey(false);
+      setSelectedKeyHash('');
+    }
+  }, [customProviderModalOpen, isEditingExisting, providerKeys]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Open/close native <dialog> via showModal() + Safari closedby fallback
   useEffect(() => {
@@ -882,6 +903,308 @@ export default function CustomProviderModal({
 
   const canVerifyAndSave = !isEditingExisting && !isOllama && Boolean(onTestCustomProvider);
 
+  const modelsListSection = (
+    <div
+      data-section="provider-models-list"
+      style={
+        showModelsInMain
+          ? {
+              flexShrink: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.6rem',
+              padding: '0.95rem',
+              borderRadius: '12px',
+              backgroundColor: 'rgba(15, 23, 42, 0.55)',
+              border: '1px solid rgba(255, 255, 255, 0.09)',
+            }
+          : {
+              borderTop: '1px solid rgba(255,255,255,0.08)',
+              paddingTop: '0.85rem',
+              marginTop: '0.2rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.55rem',
+            }
+      }
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+          <span style={{ fontWeight: 600, fontSize: '0.88rem', color: '#fff' }}>
+            {t.modelsList}
+          </span>
+          <span style={{
+            fontSize: '0.72rem',
+            color: formModels.length > 0 ? '#86efac' : '#94a3b8',
+            backgroundColor: formModels.length > 0 ? 'rgba(16, 185, 129, 0.12)' : 'rgba(148, 163, 184, 0.12)',
+            border: formModels.length > 0 ? '1px solid rgba(16, 185, 129, 0.28)' : '1px solid rgba(148, 163, 184, 0.2)',
+            borderRadius: '999px',
+            padding: '0.08rem 0.45rem',
+            fontWeight: 600,
+          }}>
+            {formModels.length}
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => void handleFetchProviderModels(false)}
+            disabled={modelFetchState.status === 'loading' || !onFetchProviderModels}
+            style={{
+              padding: '0.28rem 0.55rem',
+              borderRadius: '5px',
+              border: '1px solid rgba(16, 185, 129, 0.4)',
+              backgroundColor: 'rgba(16, 185, 129, 0.1)',
+              color: '#34d399',
+              cursor: modelFetchState.status === 'loading' ? 'not-allowed' : 'pointer',
+              fontSize: '0.76rem',
+              opacity: modelFetchState.status === 'loading' ? 0.6 : 1,
+            }}
+          >
+            {modelFetchState.status === 'loading' ? helperText.fetchingModels : helperText.fetchModels}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleFormAddModel}
+            style={{
+              padding: '0.28rem 0.55rem',
+              borderRadius: '5px',
+              border: '1px solid rgba(59, 130, 246, 0.4)',
+              backgroundColor: 'rgba(59, 130, 246, 0.1)',
+              color: '#60a5fa',
+              cursor: 'pointer',
+              fontSize: '0.76rem',
+            }}
+          >
+            {t.addModel}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleFormClearModels}
+            disabled={formModels.length === 0}
+            style={{
+              padding: '0.28rem 0.55rem',
+              borderRadius: '5px',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              backgroundColor: 'rgba(239, 68, 68, 0.1)',
+              color: '#fca5a5',
+              cursor: formModels.length === 0 ? 'not-allowed' : 'pointer',
+              fontSize: '0.76rem',
+              opacity: formModels.length === 0 ? 0.55 : 1,
+            }}
+          >
+            {helperText.clearAllModels}
+          </button>
+        </div>
+      </div>
+
+      <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+        {isZh
+          ? '✨ 上下文长度、最大输出及视觉/工具能力会按模型自动识别，无需手动填写。'
+          : '✨ Context window, max output, vision, and tool capabilities are auto-detected per model.'}
+      </div>
+
+      <div style={{
+        padding: '0.65rem',
+        borderRadius: '8px',
+        backgroundColor: 'rgba(16, 185, 129, 0.06)',
+        border: '1px solid rgba(16, 185, 129, 0.18)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '0.5rem',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <span style={{ color: '#d1fae5', fontWeight: 700, fontSize: '0.8rem' }}>
+            {helperText.fetchedProviderModels}
+            {fetchedProviderModels.length > 0 ? ` (${fetchedProviderModels.length})` : ''}
+          </span>
+          <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+            <button
+              type="button"
+              onClick={handleAddAllFetchedModels}
+              disabled={fetchedProviderModels.length === 0}
+              style={{
+                padding: '0.25rem 0.55rem',
+                borderRadius: '4px',
+                border: '1px solid rgba(16, 185, 129, 0.35)',
+                backgroundColor: 'rgba(16, 185, 129, 0.12)',
+                color: '#6ee7b7',
+                cursor: fetchedProviderModels.length === 0 ? 'not-allowed' : 'pointer',
+                fontSize: '0.74rem',
+                opacity: fetchedProviderModels.length === 0 ? 0.55 : 1,
+              }}
+            >
+              {helperText.addAllFetchedModels}
+            </button>
+            <button
+              type="button"
+              onClick={handleRemoveAllFetchedModels}
+              disabled={fetchedProviderModels.length === 0}
+              style={{
+                padding: '0.25rem 0.55rem',
+                borderRadius: '4px',
+                border: '1px solid rgba(239, 68, 68, 0.32)',
+                backgroundColor: 'rgba(239, 68, 68, 0.09)',
+                color: '#fca5a5',
+                cursor: fetchedProviderModels.length === 0 ? 'not-allowed' : 'pointer',
+                fontSize: '0.74rem',
+                opacity: fetchedProviderModels.length === 0 ? 0.55 : 1,
+              }}
+            >
+              {helperText.removeAllFetchedModels}
+            </button>
+          </div>
+        </div>
+        {fetchedProviderModels.length > 0 ? (
+          <div style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '0.35rem',
+            maxHeight: '140px',
+            overflowY: 'auto',
+            overscrollBehavior: 'contain',
+            paddingRight: '0.15rem',
+          }}>
+            {fetchedProviderModels.map((model) => {
+              const alreadyAdded = formModels.some((item) => item.id === model.id);
+              return (
+                <button
+                  key={model.id}
+                  type="button"
+                  onClick={() => handleToggleFetchedModel(model)}
+                  title={alreadyAdded
+                    ? (isZh ? `点击移除 ${model.id}` : `Click to remove ${model.id}`)
+                    : (isZh ? `点击添加 ${model.id}` : `Click to add ${model.id}`)}
+                  style={{
+                    padding: '0.2rem 0.48rem',
+                    borderRadius: '999px',
+                    border: alreadyAdded ? '1px solid rgba(16, 185, 129, 0.55)' : '1px solid rgba(255,255,255,0.08)',
+                    backgroundColor: alreadyAdded ? 'rgba(16, 185, 129, 0.14)' : 'rgba(15, 23, 42, 0.55)',
+                    color: alreadyAdded ? '#bbf7d0' : '#e5e7eb',
+                    cursor: 'pointer',
+                    fontSize: '0.72rem',
+                  }}
+                >
+                  {alreadyAdded ? `✓ ${model.id}` : model.id}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div style={{ color: '#9ca3af', fontSize: '0.75rem' }}>
+            {isZh ? '点击“从供应商拉取”查看支持的模型。' : 'Click “Fetch from provider” to view supported models.'}
+          </div>
+        )}
+      </div>
+
+      {modelFetchState.message && (
+        <div style={{
+          fontSize: '0.76rem',
+          color: modelFetchState.status === 'error' ? '#fca5a5' : '#86efac',
+          backgroundColor: modelFetchState.status === 'error' ? 'rgba(239, 68, 68, 0.08)' : 'rgba(16, 185, 129, 0.08)',
+          border: `1px solid ${modelFetchState.status === 'error' ? 'rgba(239, 68, 68, 0.25)' : 'rgba(16, 185, 129, 0.25)'}`,
+          borderRadius: '6px',
+          padding: '0.4rem 0.6rem',
+        }}>
+          {modelFetchState.message}
+        </div>
+      )}
+
+      {formModels.length > 0 ? (
+        <div style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '0.5rem',
+          maxHeight: showModelsInMain ? '300px' : '240px',
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+          scrollbarGutter: 'stable',
+          paddingRight: '0.2rem',
+        }}>
+          {formModels.map((model, index) => {
+            const preview = model.id ? inferModelMetadata(model.id, model) : null;
+            return (
+              <div key={index} style={{
+                flexShrink: 0,
+                padding: '0.5rem 0.6rem',
+                borderRadius: '8px',
+                backgroundColor: 'rgba(0,0,0,0.18)',
+                border: '1px solid rgba(255,255,255,0.05)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.32rem',
+              }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr auto', gap: '0.45rem', alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    placeholder={t.modelId}
+                    value={model.id}
+                    onChange={(e) => handleFormUpdateModel(index, { id: e.target.value })}
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    style={{
+                      padding: '0.35rem 0.55rem',
+                      borderRadius: '5px',
+                      border: '1px solid rgba(255, 255, 255, 0.09)',
+                      backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                      color: '#fff',
+                      fontSize: '0.82rem',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                    }}
+                  />
+                  <input
+                    type="text"
+                    placeholder={isZh ? '显示名称（可选）' : 'Display name (optional)'}
+                    value={model.displayName === model.id ? '' : (model.displayName || '')}
+                    onChange={(e) => handleFormUpdateModel(index, { displayName: e.target.value })}
+                    style={{
+                      padding: '0.35rem 0.55rem',
+                      borderRadius: '5px',
+                      border: '1px solid rgba(255, 255, 255, 0.09)',
+                      backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                      color: '#fff',
+                      fontSize: '0.82rem',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleFormRemoveModel(index)}
+                    style={{
+                      padding: '0.35rem 0.55rem',
+                      borderRadius: '5px',
+                      border: 'none',
+                      backgroundColor: 'rgba(239, 68, 68, 0.12)',
+                      color: '#f87171',
+                      cursor: 'pointer',
+                      fontSize: '0.78rem',
+                    }}
+                  >
+                    {t.removeModel}
+                  </button>
+                </div>
+                {preview && (
+                  <div style={{ fontSize: '0.71rem', color: '#64748b', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span>{formatTokenCountCompact(preview.contextWindow)} {isZh ? '上下文' : 'ctx'}</span>
+                    {preview.maxOutput && <span>· {formatTokenCountCompact(preview.maxOutput)} {isZh ? '输出' : 'out'}</span>}
+                    {preview.supportsVision && <span>· {isZh ? '视觉' : 'Vision'}</span>}
+                    {preview.supportsTools && <span>· {isZh ? '工具' : 'Tools'}</span>}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div style={{ textAlign: 'center', color: '#9ca3af', fontSize: '0.78rem', padding: '0.75rem', border: '1px dashed rgba(255,255,255,0.08)', borderRadius: '6px' }}>
+          {isZh ? '暂无自定义模型（保存时将自动使用默认配置或拉取到的模型）。' : 'No custom models yet (defaults or auto-discovered models will be used).'}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: `
@@ -910,7 +1233,8 @@ export default function CustomProviderModal({
           border-radius: 10px;
           border: 1px solid rgba(255, 255, 255, 0.08);
           background: rgba(15, 23, 42, 0.35);
-          overflow: hidden;
+          overflow: clip;
+          flex-shrink: 0;
         }
         .provider-advanced-details > summary {
           list-style: none;
@@ -973,7 +1297,7 @@ export default function CustomProviderModal({
           }}
         >
           {/* Header */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexShrink: 0 }}>
             <div>
               <h1 id={titleId} style={{ fontSize: '1.2rem', margin: 0, color: '#fff', fontWeight: 700 }}>
                 {isEditingExisting
@@ -1012,14 +1336,16 @@ export default function CustomProviderModal({
             </button>
           </div>
 
-          <StepperIndicator
-            steps={[helperText.chooseTemplate, helperText.configureKey, helperText.testAndSave]}
-            currentStep={currentStep}
-          />
+          <div style={{ flexShrink: 0 }}>
+            <StepperIndicator
+              steps={[helperText.chooseTemplate, helperText.configureKey, helperText.testAndSave]}
+              currentStep={currentStep}
+            />
+          </div>
 
           {/* Quick mode vs Link Import toggle (only when adding new) */}
           {!editingCustomProvider && onImportProviderLink && (
-            <div style={{ display: 'flex', gap: '0.45rem', padding: '0.25rem', borderRadius: '10px', background: 'rgba(0, 0, 0, 0.25)', border: '1px solid rgba(255, 255, 255, 0.06)' }}>
+            <div style={{ display: 'flex', gap: '0.45rem', padding: '0.25rem', borderRadius: '10px', background: 'rgba(0, 0, 0, 0.25)', border: '1px solid rgba(255, 255, 255, 0.06)', flexShrink: 0 }}>
               <button
                 type="button"
                 className="wizard-btn"
@@ -1155,6 +1481,7 @@ export default function CustomProviderModal({
                 minHeight: 0,
                 overflowY: 'auto',
                 overscrollBehavior: 'contain',
+                scrollbarGutter: 'stable',
                 touchAction: 'pan-y',
                 display: 'flex',
                 flexDirection: 'column',
@@ -1163,7 +1490,7 @@ export default function CustomProviderModal({
               }}>
               {/* Step 1: Compact Categorized Provider Picker (Add mode only) */}
               {!editingCustomProvider && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', flexShrink: 0 }}>
                   <div>
                     <div style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, marginBottom: '0.28rem' }}>
                       {isZh ? '热门常用 & 第三方中转站' : 'Popular & Custom Relays'}
@@ -1229,6 +1556,7 @@ export default function CustomProviderModal({
 
               {/* Step 2: Essential Fields ONLY (1-2 inputs for beginners!) */}
               <div style={{
+                flexShrink: 0,
                 display: 'flex',
                 flexDirection: 'column',
                 gap: '0.8rem',
@@ -1578,17 +1906,24 @@ export default function CustomProviderModal({
                 )}
               </div>
 
-              {/* Step 3 (Collapsed by default): Native <details> Advanced Settings */}
+              {/* Models List: shown directly in main area when editing, importing, or configuring custom providers */}
+              {showModelsInMain && modelsListSection}
+
+              {/* Step 3 (Collapsed by default when adding): Native <details> Advanced Settings */}
               <details
                 className="provider-advanced-details"
                 open={advancedOpen}
                 onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
               >
                 <summary>
-                  <span>{isZh ? '高级设置（ID、认证格式、模型前缀、模型列表）' : 'Advanced Settings (ID, Auth Format, Prefixes, Models)'}</span>
+                  <span>
+                    {showModelsInMain
+                      ? (isZh ? '高级设置（ID、认证格式、模型前缀、测试模型、UA）' : 'Advanced Settings (ID, Auth Format, Prefixes, Test Model, UA)')
+                      : (isZh ? '高级设置（ID、认证格式、模型前缀、模型列表）' : 'Advanced Settings (ID, Auth Format, Prefixes, Models)')}
+                  </span>
                   <span style={{ marginLeft: 'auto', fontSize: '0.73rem', color: '#64748b', fontWeight: 400 }}>
                     {resolvedIdentity.id || 'auto'} · {formHeaderFormat}
-                    {formModels.length > 0 ? ` · ${formModels.length} models` : ''}
+                    {!showModelsInMain && formModels.length > 0 ? ` · ${formModels.length} models` : ''}
                   </span>
                 </summary>
 
@@ -1815,250 +2150,8 @@ export default function CustomProviderModal({
                     </div>
                   </div>
 
-                  {/* Models List Section */}
-                  <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '0.85rem', marginTop: '0.2rem' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem', flexWrap: 'wrap', gap: '0.4rem' }}>
-                      <span style={{ fontWeight: 600, fontSize: '0.88rem', color: '#fff' }}>
-                        {t.modelsList}
-                      </span>
-                      <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          onClick={() => void handleFetchProviderModels(false)}
-                          disabled={modelFetchState.status === 'loading' || !onFetchProviderModels}
-                          style={{
-                            padding: '0.28rem 0.55rem',
-                            borderRadius: '5px',
-                            border: '1px solid rgba(16, 185, 129, 0.4)',
-                            backgroundColor: 'rgba(16, 185, 129, 0.1)',
-                            color: '#34d399',
-                            cursor: modelFetchState.status === 'loading' ? 'not-allowed' : 'pointer',
-                            fontSize: '0.76rem',
-                            opacity: modelFetchState.status === 'loading' ? 0.6 : 1,
-                          }}
-                        >
-                          {modelFetchState.status === 'loading' ? helperText.fetchingModels : helperText.fetchModels}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleFormAddModel}
-                          style={{
-                            padding: '0.28rem 0.55rem',
-                            borderRadius: '5px',
-                            border: '1px solid rgba(59, 130, 246, 0.4)',
-                            backgroundColor: 'rgba(59, 130, 246, 0.1)',
-                            color: '#60a5fa',
-                            cursor: 'pointer',
-                            fontSize: '0.76rem',
-                          }}
-                        >
-                          {t.addModel}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleFormClearModels}
-                          disabled={formModels.length === 0}
-                          style={{
-                            padding: '0.28rem 0.55rem',
-                            borderRadius: '5px',
-                            border: '1px solid rgba(239, 68, 68, 0.35)',
-                            backgroundColor: 'rgba(239, 68, 68, 0.1)',
-                            color: '#fca5a5',
-                            cursor: formModels.length === 0 ? 'not-allowed' : 'pointer',
-                            fontSize: '0.76rem',
-                            opacity: formModels.length === 0 ? 0.55 : 1,
-                          }}
-                        >
-                          {helperText.clearAllModels}
-                        </button>
-                      </div>
-                    </div>
-                    <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginBottom: '0.6rem' }}>
-                      {isZh
-                        ? '✨ 上下文长度、最大输出及视觉/工具能力会按模型自动识别，无需手动填写。'
-                        : '✨ Context window, max output, vision, and tool capabilities are auto-detected per model.'}
-                    </div>
-
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', maxHeight: '240px', overflowY: 'auto', paddingRight: '0.2rem' }}>
-                      <div style={{
-                        padding: '0.65rem',
-                        borderRadius: '8px',
-                        backgroundColor: 'rgba(16, 185, 129, 0.06)',
-                        border: '1px solid rgba(16, 185, 129, 0.18)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '0.5rem',
-                      }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
-                          <span style={{ color: '#d1fae5', fontWeight: 700, fontSize: '0.8rem' }}>
-                            {helperText.fetchedProviderModels}
-                          </span>
-                          <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
-                            <button
-                              type="button"
-                              onClick={handleAddAllFetchedModels}
-                              disabled={fetchedProviderModels.length === 0}
-                              style={{
-                                padding: '0.25rem 0.55rem',
-                                borderRadius: '4px',
-                                border: '1px solid rgba(16, 185, 129, 0.35)',
-                                backgroundColor: 'rgba(16, 185, 129, 0.12)',
-                                color: '#6ee7b7',
-                                cursor: fetchedProviderModels.length === 0 ? 'not-allowed' : 'pointer',
-                                fontSize: '0.74rem',
-                                opacity: fetchedProviderModels.length === 0 ? 0.55 : 1,
-                              }}
-                            >
-                              {helperText.addAllFetchedModels}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleRemoveAllFetchedModels}
-                              disabled={fetchedProviderModels.length === 0}
-                              style={{
-                                padding: '0.25rem 0.55rem',
-                                borderRadius: '4px',
-                                border: '1px solid rgba(239, 68, 68, 0.32)',
-                                backgroundColor: 'rgba(239, 68, 68, 0.09)',
-                                color: '#fca5a5',
-                                cursor: fetchedProviderModels.length === 0 ? 'not-allowed' : 'pointer',
-                                fontSize: '0.74rem',
-                                opacity: fetchedProviderModels.length === 0 ? 0.55 : 1,
-                              }}
-                            >
-                              {helperText.removeAllFetchedModels}
-                            </button>
-                          </div>
-                        </div>
-                        {fetchedProviderModels.length > 0 ? (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
-                            {fetchedProviderModels.map((model) => {
-                              const alreadyAdded = formModels.some((item) => item.id === model.id);
-                              return (
-                                <button
-                                  key={model.id}
-                                  type="button"
-                                  onClick={() => handleToggleFetchedModel(model)}
-                                  title={alreadyAdded
-                                    ? (isZh ? `点击移除 ${model.id}` : `Click to remove ${model.id}`)
-                                    : (isZh ? `点击添加 ${model.id}` : `Click to add ${model.id}`)}
-                                  style={{
-                                    padding: '0.2rem 0.48rem',
-                                    borderRadius: '999px',
-                                    border: alreadyAdded ? '1px solid rgba(16, 185, 129, 0.55)' : '1px solid rgba(255,255,255,0.08)',
-                                    backgroundColor: alreadyAdded ? 'rgba(16, 185, 129, 0.14)' : 'rgba(15, 23, 42, 0.55)',
-                                    color: alreadyAdded ? '#bbf7d0' : '#e5e7eb',
-                                    cursor: 'pointer',
-                                    fontSize: '0.72rem',
-                                  }}
-                                >
-                                  {alreadyAdded ? `✓ ${model.id}` : model.id}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <div style={{ color: '#9ca3af', fontSize: '0.75rem' }}>
-                            {isZh ? '点击“从供应商拉取”查看支持的模型。' : 'Click “Fetch from provider” to view supported models.'}
-                          </div>
-                        )}
-                      </div>
-
-                      {modelFetchState.message && (
-                        <div style={{
-                          fontSize: '0.76rem',
-                          color: modelFetchState.status === 'error' ? '#fca5a5' : '#86efac',
-                          backgroundColor: modelFetchState.status === 'error' ? 'rgba(239, 68, 68, 0.08)' : 'rgba(16, 185, 129, 0.08)',
-                          border: `1px solid ${modelFetchState.status === 'error' ? 'rgba(239, 68, 68, 0.25)' : 'rgba(16, 185, 129, 0.25)'}`,
-                          borderRadius: '6px',
-                          padding: '0.4rem 0.6rem',
-                        }}>
-                          {modelFetchState.message}
-                        </div>
-                      )}
-
-                      {formModels.map((model, index) => {
-                        const preview = model.id ? inferModelMetadata(model.id, model) : null;
-                        return (
-                          <div key={index} style={{
-                            padding: '0.5rem 0.6rem',
-                            borderRadius: '8px',
-                            backgroundColor: 'rgba(0,0,0,0.18)',
-                            border: '1px solid rgba(255,255,255,0.05)',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '0.32rem',
-                          }}>
-                            <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr auto', gap: '0.45rem', alignItems: 'center' }}>
-                              <input
-                                type="text"
-                                placeholder={t.modelId}
-                                value={model.id}
-                                onChange={(e) => handleFormUpdateModel(index, { id: e.target.value })}
-                                autoCorrect="off"
-                                autoCapitalize="none"
-                                spellCheck={false}
-                                style={{
-                                  padding: '0.35rem 0.55rem',
-                                  borderRadius: '5px',
-                                  border: '1px solid rgba(255, 255, 255, 0.09)',
-                                  backgroundColor: 'rgba(0, 0, 0, 0.25)',
-                                  color: '#fff',
-                                  fontSize: '0.82rem',
-                                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                                }}
-                              />
-                              <input
-                                type="text"
-                                placeholder={isZh ? '显示名称（可选）' : 'Display name (optional)'}
-                                value={model.displayName === model.id ? '' : (model.displayName || '')}
-                                onChange={(e) => handleFormUpdateModel(index, { displayName: e.target.value })}
-                                style={{
-                                  padding: '0.35rem 0.55rem',
-                                  borderRadius: '5px',
-                                  border: '1px solid rgba(255, 255, 255, 0.09)',
-                                  backgroundColor: 'rgba(0, 0, 0, 0.25)',
-                                  color: '#fff',
-                                  fontSize: '0.82rem',
-                                }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() => handleFormRemoveModel(index)}
-                                style={{
-                                  padding: '0.35rem 0.55rem',
-                                  borderRadius: '5px',
-                                  border: 'none',
-                                  backgroundColor: 'rgba(239, 68, 68, 0.12)',
-                                  color: '#f87171',
-                                  cursor: 'pointer',
-                                  fontSize: '0.78rem',
-                                }}
-                              >
-                                {t.removeModel}
-                              </button>
-                            </div>
-                            {preview && (
-                              <div style={{ fontSize: '0.71rem', color: '#64748b', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                                <span>{formatTokenCountCompact(preview.contextWindow)} {isZh ? '上下文' : 'ctx'}</span>
-                                {preview.maxOutput && <span>· {formatTokenCountCompact(preview.maxOutput)} {isZh ? '输出' : 'out'}</span>}
-                                {preview.supportsVision && <span>· {isZh ? '视觉' : 'Vision'}</span>}
-                                {preview.supportsTools && <span>· {isZh ? '工具' : 'Tools'}</span>}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-
-                      {formModels.length === 0 && (
-                        <div style={{ textAlign: 'center', color: '#9ca3af', fontSize: '0.78rem', padding: '0.75rem', border: '1px dashed rgba(255,255,255,0.08)', borderRadius: '6px' }}>
-                          {isZh ? '暂无自定义模型（保存时将自动使用默认配置或拉取到的模型）。' : 'No custom models yet (defaults or auto-discovered models will be used).'}
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                  {/* Models List Section (stays inside Advanced Settings for quick built-in key onboarding) */}
+                  {!showModelsInMain && modelsListSection}
                 </div>
               </details>
 
@@ -2068,6 +2161,7 @@ export default function CustomProviderModal({
                   role="status"
                   aria-live="polite"
                   style={{
+                    flexShrink: 0,
                     padding: '0.65rem 0.85rem',
                     borderRadius: '10px',
                     background: 'rgba(239, 68, 68, 0.12)',
