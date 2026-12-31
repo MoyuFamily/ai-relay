@@ -31,25 +31,39 @@ function formatDailyReport(msg: WebhookMessage): string {
 ${providerLines}`;
 }
 
+const ALERT_METRIC_LABELS: Record<import('../types').AlertData['metric'], string> = {
+  requests: '请求数',
+  tokens: 'Tokens',
+  key_health: 'Key 健康',
+  low_balance: '账户余额',
+  circuit_open: '熔断触发',
+  failover_surge: 'Failover 激增',
+};
+
 function formatAlert(msg: WebhookMessage): string {
   const a = msg.data as import('../types').AlertData;
-  const metricLabel = a.metric === 'requests' ? '请求数' : 'Tokens';
-  const icon = a.exceededBy >= 50 ? '🔴' : '🟡';
+  const metricLabel = ALERT_METRIC_LABELS[a.metric] || a.metric;
+  const isCritical = a.metric === 'circuit_open' || a.metric === 'key_health' || a.exceededBy >= 50;
+  const icon = isCritical ? '🔴' : '🟡';
+  const title = msg.title?.trim() || 'AI-Relay 配额告警';
+  const detailLine = a.detail ? `\n- **详情**: ${a.detail}` : '';
+  const exceededLine = a.metric === 'requests' || a.metric === 'tokens'
+    ? `\n- **超限幅度**: +${a.exceededBy.toFixed(1)}%`
+    : '';
 
-  return `# ${icon} AI-Relay 配额告警
+  return `# ${icon} ${title}
 - **Provider**: ${a.provider}
-- **指标**: ${metricLabel}
+- **告警类型**: ${metricLabel}
 - **当前值**: ${a.currentValue.toLocaleString()}
-- **阈值**: ${a.threshold.toLocaleString()}
-- **超限幅度**: +${a.exceededBy.toFixed(1)}%
-- **日期**: ${a.date}`;
+- **阈值**: ${a.threshold.toLocaleString()}${exceededLine}
+- **日期**: ${a.date}${detailLine}`;
 }
 
 export class DingTalkAdapter implements WebhookAdapter {
   format(msg: WebhookMessage): unknown {
     const title = msg.type === 'daily_report'
       ? `📊 AI-Relay 日报`
-      : `⚠️ AI-Relay 配额告警`;
+      : `⚠️ ${msg.title?.trim() || 'AI-Relay 配额告警'}`;
     const text = msg.type === 'daily_report'
       ? formatDailyReport(msg)
       : formatAlert(msg);

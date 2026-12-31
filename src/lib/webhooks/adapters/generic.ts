@@ -42,6 +42,7 @@ function buildPayload(config: WebhookConfig, msg: WebhookMessage): unknown {
       threshold: String(a.threshold),
       exceededBy: a.exceededBy.toFixed(1),
       date: a.date,
+      detail: a.detail || '',
     });
   }
 

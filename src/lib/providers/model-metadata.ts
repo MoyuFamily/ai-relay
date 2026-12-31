@@ -110,7 +110,7 @@ function inferFamilyDefaults(modelId: string): InferredDefaults {
     };
   }
 
-  if (/^gpt-6/.test(bare)) {
+  if (/(?:^|[-_])gpt-6(?:\b|[-.])/.test(bare)) {
     return {
       contextWindow: 1_000_000,
       maxOutput: 128_000,
@@ -120,7 +120,7 @@ function inferFamilyDefaults(modelId: string): InferredDefaults {
     };
   }
 
-  if (/^gpt-5/.test(bare)) {
+  if (/(?:^|[-_])gpt-5(?:\b|[-.])/.test(bare)) {
     return {
       contextWindow: 400_000,
       maxOutput: 128_000,
@@ -130,7 +130,7 @@ function inferFamilyDefaults(modelId: string): InferredDefaults {
     };
   }
 
-  if (/^(o3|o4)\b/.test(bare) || /^(o3|o4)-/.test(bare)) {
+  if (/(?:^|[-_])(o3|o4)(?:\b|-)/.test(bare)) {
     return {
       contextWindow: 200_000,
       maxOutput: 100_000,
@@ -140,7 +140,7 @@ function inferFamilyDefaults(modelId: string): InferredDefaults {
     };
   }
 
-  if (/^(gpt-|chatgpt-|o1\b|o1-)/.test(bare)) {
+  if (/(?:^|[-_])(gpt-|chatgpt-|o1\b|o1-)/.test(bare)) {
     return {
       contextWindow: 128_000,
       maxOutput: 16_384,

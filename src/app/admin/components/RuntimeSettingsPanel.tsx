@@ -11,6 +11,7 @@ interface RuntimeSettingsData {
   maxConcurrent?: number | null;
   maxQueue?: number | null;
   maxRequestBytes?: number | null;
+  maxInlineImageBytes?: number | null;
   enableRequestLogs?: boolean | null;
   requestLogsMaxEntries?: number | null;
   allowLocalKeySync?: boolean | null;
@@ -33,6 +34,7 @@ interface EnvDefaults {
   maxConcurrent: number;
   maxQueue: number;
   maxRequestBytes: number;
+  maxInlineImageBytes: number;
   enableRequestLogs: boolean;
   requestLogsMaxEntries: number;
   allowLocalKeySync: boolean;
@@ -80,6 +82,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
   const [maxConcurrent, setMaxConcurrent] = useState('');
   const [maxQueue, setMaxQueue] = useState('');
   const [maxRequestBytes, setMaxRequestBytes] = useState('');
+  const [maxInlineImageBytes, setMaxInlineImageBytes] = useState('');
   const [enableRequestLogs, setEnableRequestLogs] = useState<'default' | 'true' | 'false'>('default');
   const [requestLogsMaxEntries, setRequestLogsMaxEntries] = useState('');
   const [allowLocalKeySync, setAllowLocalKeySync] = useState<'default' | 'true' | 'false'>('default');
@@ -115,6 +118,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
       setMaxConcurrent(s.maxConcurrent !== undefined && s.maxConcurrent !== null ? String(s.maxConcurrent) : '');
       setMaxQueue(s.maxQueue !== undefined && s.maxQueue !== null ? String(s.maxQueue) : '');
       setMaxRequestBytes(s.maxRequestBytes !== undefined && s.maxRequestBytes !== null ? String(s.maxRequestBytes) : '');
+      setMaxInlineImageBytes(s.maxInlineImageBytes !== undefined && s.maxInlineImageBytes !== null ? String(s.maxInlineImageBytes) : '');
       setEnableRequestLogs(typeof s.enableRequestLogs === 'boolean' ? String(s.enableRequestLogs) as 'true' | 'false' : 'default');
       setRequestLogsMaxEntries(s.requestLogsMaxEntries !== undefined && s.requestLogsMaxEntries !== null ? String(s.requestLogsMaxEntries) : '');
       setAllowLocalKeySync(typeof s.allowLocalKeySync === 'boolean' ? String(s.allowLocalKeySync) as 'true' | 'false' : 'default');
@@ -151,6 +155,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
         maxConcurrent: maxConcurrent.trim() === '' ? null : Number(maxConcurrent.trim()),
         maxQueue: maxQueue.trim() === '' ? null : Number(maxQueue.trim()),
         maxRequestBytes: maxRequestBytes.trim() === '' ? null : Number(maxRequestBytes.trim()),
+        maxInlineImageBytes: maxInlineImageBytes.trim() === '' ? null : Number(maxInlineImageBytes.trim()),
         enableRequestLogs: enableRequestLogs === 'default' ? null : enableRequestLogs === 'true',
         requestLogsMaxEntries: requestLogsMaxEntries.trim() === '' ? null : Number(requestLogsMaxEntries.trim()),
         allowLocalKeySync: allowLocalKeySync === 'default' ? null : allowLocalKeySync === 'true',
@@ -473,6 +478,19 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
                 value={maxRequestBytes}
                 onChange={(e) => setMaxRequestBytes(e.target.value)}
                 placeholder={defaults ? `${isZh ? '默认' : 'Default'}: ${defaults.maxRequestBytes}` : '10485760'}
+                style={inputStyle}
+              />
+            </div>
+
+            <div>
+              <label style={labelStyle}>
+                {isZh ? '单张内联图片上限 (bytes，0=不限)' : 'Max Inline Image (bytes, 0=off)'}
+              </label>
+              <input
+                type="number"
+                value={maxInlineImageBytes}
+                onChange={(e) => setMaxInlineImageBytes(e.target.value)}
+                placeholder={defaults ? `${isZh ? '默认' : 'Default'}: ${defaults.maxInlineImageBytes}` : '1048576'}
                 style={inputStyle}
               />
             </div>

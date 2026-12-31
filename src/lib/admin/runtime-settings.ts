@@ -31,6 +31,8 @@ export interface RuntimeSettings {
   maxQueue?: number | null;
   /** Override `RELAY_MAX_REQUEST_BYTES` (0 = disabled, >= 1024). */
   maxRequestBytes?: number | null;
+  /** Override `RELAY_MAX_INLINE_IMAGE_BYTES` (0 = disabled, 1024..52428800, default 1MB). */
+  maxInlineImageBytes?: number | null;
   /** Override `ENABLE_REQUEST_LOGS`. */
   enableRequestLogs?: boolean | null;
   /** Override `REQUEST_LOGS_MAX_ENTRIES` (1..5000). */
@@ -132,6 +134,12 @@ function parseSettings(raw: unknown): RuntimeSettings {
     }
     if (typeof obj.maxRequestBytes === 'number' && Number.isFinite(obj.maxRequestBytes) && obj.maxRequestBytes >= 0) {
       out.maxRequestBytes = obj.maxRequestBytes === 0 ? 0 : Math.max(1_024, Math.floor(obj.maxRequestBytes));
+    }
+    if (typeof obj.maxInlineImageBytes === 'number' && Number.isFinite(obj.maxInlineImageBytes) && obj.maxInlineImageBytes >= 0) {
+      out.maxInlineImageBytes =
+        obj.maxInlineImageBytes === 0
+          ? 0
+          : Math.min(50 * 1024 * 1024, Math.max(1_024, Math.floor(obj.maxInlineImageBytes)));
     }
     if (typeof obj.enableRequestLogs === 'boolean') {
       out.enableRequestLogs = obj.enableRequestLogs;
@@ -408,6 +416,21 @@ export function validateRuntimeSettingsPatch(input: Record<string, unknown>): Ru
         throw new Error('maxRequestBytes must be 0 (disabled) or at least 1024 bytes.');
       }
       patch.maxRequestBytes = n === 0 ? 0 : Math.floor(n);
+    }
+  }
+
+  if ('maxInlineImageBytes' in input) {
+    if (input.maxInlineImageBytes === null || input.maxInlineImageBytes === '') {
+      patch.maxInlineImageBytes = null;
+    } else {
+      const n = Number(input.maxInlineImageBytes);
+      if (!Number.isFinite(n) || n < 0 || n > 50 * 1024 * 1024) {
+        throw new Error('maxInlineImageBytes must be 0 (disabled) or between 1024 and 52428800.');
+      }
+      if (n > 0 && n < 1_024) {
+        throw new Error('maxInlineImageBytes must be 0 (disabled) or at least 1024 bytes.');
+      }
+      patch.maxInlineImageBytes = n === 0 ? 0 : Math.floor(n);
     }
   }
 

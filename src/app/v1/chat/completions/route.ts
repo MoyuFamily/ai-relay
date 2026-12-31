@@ -19,6 +19,7 @@ import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
 import { isCloudflareSync, runAfterResponse, createAfterStreamHook, type AfterStreamHook } from '@/lib/cf-env';
+import { getRuntimeSettings } from '@/lib/admin/runtime-settings';
 
 export const runtime = 'nodejs';
 // Vercel Hobby (Fluid Compute) supports up to 300s maxDuration.
@@ -474,7 +475,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // 2. Initialize usage storage in parallel with reading request body
+  // 2. Initialize usage storage & warm runtime settings in parallel with reading request body
   const onCloudflare = isCloudflareSync();
   const [usageStorage, rawBodyResult] = await Promise.all([
     createUsageStorage(),
@@ -482,6 +483,7 @@ export async function POST(request: NextRequest) {
       (text) => ({ ok: true as const, text }),
       () => ({ ok: false as const, text: '' })
     ),
+    getRuntimeSettings().catch(() => {}),
   ]);
   if (!onCloudflare) {
     batchRecorder.setStorage(usageStorage as any);
@@ -510,7 +512,8 @@ export async function POST(request: NextRequest) {
   // Guard against oversized inline payloads (abuse / accidental huge images).
   // Always enforce the O(1) total request-size cap first (4.5MB on Vercel, 10MB
   // elsewhere) to catch chunked bodies without Content-Length. Off Cloudflare,
-  // also run the precise per-image 1MB base64 scan (too expensive for CF's 10ms CPU).
+  // also run the precise per-image base64 scan (configurable via maxInlineImageBytes,
+  // default 1MB; too expensive for CF's 10ms CPU).
   const totalSizeCheck = validateRequestSize(rawBody?.length ?? 0);
   const sizeCheck = !totalSizeCheck.valid
     ? totalSizeCheck

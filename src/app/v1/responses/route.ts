@@ -18,6 +18,7 @@ import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
 import { isCloudflareSync, runAfterResponse, createAfterStreamHook, type AfterStreamHook } from '@/lib/cf-env';
+import { getRuntimeSettings } from '@/lib/admin/runtime-settings';
 
 export const runtime = 'nodejs';
 // Vercel Hobby (Fluid Compute) supports up to 300s maxDuration.
@@ -308,7 +309,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // 2. Initialize usage storage in parallel with reading request body
+  // 2. Initialize usage storage & warm runtime settings in parallel with reading request body
   const onCloudflare = isCloudflareSync();
   const [usageStorage, rawBodyResult] = await Promise.all([
     createUsageStorage(),
@@ -316,6 +317,7 @@ export async function POST(request: NextRequest) {
       (text) => ({ ok: true as const, text }),
       () => ({ ok: false as const, text: '' })
     ),
+    getRuntimeSettings().catch(() => {}),
   ]);
   if (!onCloudflare) {
     batchRecorder.setStorage(usageStorage as any);

@@ -15,9 +15,12 @@ import { createUsageStorage } from '../usage/factory';
 import {
   checkRateLimit,
   record429,
+  record5xx,
   recordSuccess,
   backoffSleep,
+  type CircuitFailureResult,
 } from './rate-limiter';
+import { sendCircuitBreakerAlert } from '../webhooks';
 import { withConcurrency } from './concurrency';
 import { smartRoute, recordProviderResult, isSmartRoutingConfigured } from '../smart-routing';
 import { isCloudflareSync, runAfterResponse } from '../cf-env';
@@ -312,6 +315,28 @@ function recordError(
   reason: string
 ): void {
   runAfterResponse(() => getErrorStorage().then((s) => s.recordError({ provider, keyHash, statusCode, reason })));
+}
+
+function notifyCircuitOpened(
+  provider: string,
+  outcome: CircuitFailureResult,
+  reason?: string
+): void {
+  if (!outcome.openedNow) return;
+  runAfterResponse(async () => {
+    try {
+      await sendCircuitBreakerAlert({
+        provider,
+        consecutiveFailures: outcome.consecutiveFailures,
+        threshold: outcome.threshold,
+        cooldownMs: outcome.cooldownMs,
+        statusCode: outcome.lastFailureStatus,
+        reason,
+      });
+    } catch {
+      // Never impact relay traffic on webhook errors
+    }
+  });
 }
 
 async function readErrorSnippet(response: Response | null | undefined): Promise<string> {
@@ -776,6 +801,7 @@ async function tryProviderWithRetries(
       const retryCheck = checkRateLimit(provider.name);
       if (!retryCheck.allowed) {
         lastError = new Error(retryCheck.reason || 'Rate limit exceeded');
+        if (retryCheck.circuitOpen) break;
         continue;
       }
     }
@@ -820,11 +846,13 @@ async function tryProviderWithRetries(
           if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 402);
           lastError = new Error(reason);
         } else {
-          record429(provider.name);
+          const cbOutcome = record429(provider.name);
+          notifyCircuitOpened(provider.name, cbOutcome, 'Rate limited by upstream (HTTP 429)');
           markCooldown(currentKey, { is429: true, retryAfterHeader });
           recordError(provider.name, currentKey.hash, 429, 'Rate limited by upstream');
           if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 429);
           lastError = new Error('Rate limited by upstream');
+          if (cbOutcome.state === 'open') break;
         }
         const nextKey = await selectKey(provider);
         if (!nextKey) break;
@@ -887,14 +915,18 @@ async function tryProviderWithRetries(
         continue;
       }
 
-      // 5xx → try next key (but don't count as 429 for circuit breaker)
+      // 5xx → count toward provider circuit breaker, cooldown key, and try next key
       if (upstreamResponse.status >= 500) {
         await cancelResponseBody(upstreamResponse);
         abortUpstream();
+        const reason = `Upstream server error (HTTP ${upstreamResponse.status})`;
+        const cbOutcome = record5xx(provider.name, upstreamResponse.status, reason);
+        notifyCircuitOpened(provider.name, cbOutcome, reason);
         markCooldown(currentKey);
         recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Upstream server error');
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, upstreamResponse.status);
-        lastError = new Error(`Upstream server error (HTTP ${upstreamResponse.status})`);
+        lastError = new Error(reason);
+        if (cbOutcome.state === 'open') break;
         const nextKey = await selectKey(provider);
         if (!nextKey) break;
         if (nextKey.hash !== currentKey.hash) {
@@ -932,9 +964,12 @@ async function tryProviderWithRetries(
       lastError = error instanceof Error ? error : new Error(String(error));
       if (smartRoutingConfigured) recordProviderResult(provider.name, false, Date.now() - startTime);
       if (error instanceof UpstreamTimeoutError) {
+        const timeoutReason = `Upstream timeout after ${error.timeoutMs}ms`;
+        const cbOutcome = record5xx(provider.name, 504, timeoutReason);
+        notifyCircuitOpened(provider.name, cbOutcome, timeoutReason);
         if (currentKey) {
           markCooldown(currentKey);
-          recordError(provider.name, currentKey.hash, 504, `Upstream timeout after ${error.timeoutMs}ms`);
+          recordError(provider.name, currentKey.hash, 504, timeoutReason);
         }
         // When RELAY_FALLBACK_ON_TIMEOUT=true (useful with short custom TTFB
         // timeouts on 300s Vercel Fluid Compute / VPS / 90s CF), fall through

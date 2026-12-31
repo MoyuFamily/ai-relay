@@ -14,6 +14,7 @@ import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
 import { isCloudflareSync, runAfterResponse, createAfterStreamHook, type AfterStreamHook } from '@/lib/cf-env';
+import { getRuntimeSettings } from '@/lib/admin/runtime-settings';
 import type { AnthropicMessagesRequest } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -539,6 +540,7 @@ export async function POST(request: NextRequest) {
       (text) => ({ ok: true as const, text }),
       () => ({ ok: false as const, text: '' })
     ),
+    getRuntimeSettings().catch(() => {}),
   ]);
   if (!onCloudflare) {
     batchRecorder.setStorage(usageStorage as any);

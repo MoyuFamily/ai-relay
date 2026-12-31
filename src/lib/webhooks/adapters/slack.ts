@@ -46,15 +46,26 @@ function buildDailyReportBlocks(msg: WebhookMessage): unknown[] {
   ];
 }
 
+const ALERT_METRIC_LABELS: Record<import('../types').AlertData['metric'], string> = {
+  requests: 'Requests',
+  tokens: 'Tokens',
+  key_health: 'Key Health',
+  low_balance: 'Low Balance',
+  circuit_open: 'Circuit Breaker Open',
+  failover_surge: 'Failover Surge',
+};
+
 function buildAlertBlocks(msg: WebhookMessage): unknown[] {
   const a = msg.data as import('../types').AlertData;
-  const metricLabel = a.metric === 'requests' ? 'Requests' : 'Tokens';
-  const icon = a.exceededBy >= 50 ? ':red_circle:' : ':large_yellow_circle:';
+  const metricLabel = ALERT_METRIC_LABELS[a.metric] || a.metric;
+  const isCritical = a.metric === 'circuit_open' || a.metric === 'key_health' || a.exceededBy >= 50;
+  const icon = isCritical ? ':red_circle:' : ':large_yellow_circle:';
+  const title = msg.title?.trim() || 'AI-Relay Quota Alert';
 
-  return [
+  const blocks: unknown[] = [
     {
       type: 'header',
-      text: { type: 'plain_text', text: `${icon} AI-Relay Quota Alert`, emoji: true },
+      text: { type: 'plain_text', text: `${icon} ${title}`, emoji: true },
     },
     {
       type: 'section',
@@ -63,11 +74,22 @@ function buildAlertBlocks(msg: WebhookMessage): unknown[] {
         { type: 'mrkdwn', text: `*Metric*\n${metricLabel}` },
         { type: 'mrkdwn', text: `*Current Value*\n${a.currentValue.toLocaleString()}` },
         { type: 'mrkdwn', text: `*Threshold*\n${a.threshold.toLocaleString()}` },
-        { type: 'mrkdwn', text: `*Exceeded By*\n+${a.exceededBy.toFixed(1)}%` },
+        ...(a.metric === 'requests' || a.metric === 'tokens'
+          ? [{ type: 'mrkdwn', text: `*Exceeded By*\n+${a.exceededBy.toFixed(1)}%` }]
+          : []),
         { type: 'mrkdwn', text: `*Date*\n${a.date}` },
       ],
     },
   ];
+
+  if (a.detail) {
+    blocks.push({
+      type: 'section',
+      text: { type: 'mrkdwn', text: `*Details*\n${a.detail}` },
+    });
+  }
+
+  return blocks;
 }
 
 export class SlackAdapter implements WebhookAdapter {

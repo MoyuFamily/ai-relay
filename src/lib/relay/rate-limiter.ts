@@ -27,8 +27,8 @@ const BACKOFF_MULTIPLIER = 2;         // double each retry
 const JITTER_FACTOR = 0.3;            // ±30% random jitter
 
 /** Circuit breaker parameters */
-const CIRCUIT_BREAKER_THRESHOLD = 5;  // consecutive 429s to trip
-const CIRCUIT_BREAKER_RESET_MS = 120_000;  // 2min cooldown before half-open
+export const CIRCUIT_BREAKER_THRESHOLD = 5;  // consecutive 429/5xx failures to trip
+export const CIRCUIT_BREAKER_RESET_MS = 120_000;  // 2min cooldown before half-open
 
 /** Token bucket parameters */
 const TOKEN_BUCKET_CAPACITY = 60;     // max burst size
@@ -72,6 +72,17 @@ interface CircuitBreakerState {
   consecutiveFailures: number;
   lastFailureAt: number;
   openedAt: number;
+  lastFailureStatus?: number;
+  lastFailureReason?: string;
+}
+
+export interface CircuitFailureResult {
+  state: CircuitState;
+  openedNow: boolean;
+  consecutiveFailures: number;
+  threshold: number;
+  cooldownMs: number;
+  lastFailureStatus?: number;
 }
 
 interface SharedRateLimiterState {
@@ -134,20 +145,65 @@ export function circuitRecordSuccess(provider: string): void {
   const circuit = getCircuit(provider);
   circuit.state = 'closed';
   circuit.consecutiveFailures = 0;
+  circuit.lastFailureStatus = undefined;
+  circuit.lastFailureReason = undefined;
+}
+
+/**
+ * Record an upstream failure (429 rate-limit, 5xx server error, or 504 timeout).
+ * Trips the circuit to open when consecutive failures reach the threshold, or
+ * immediately re-opens the circuit if a half-open probe fails.
+ */
+export function circuitRecordFailure(
+  provider: string,
+  statusCode?: number,
+  reason?: string
+): CircuitFailureResult {
+  const circuit = getCircuit(provider);
+  const prevState = circuit.state;
+  const now = Date.now();
+  circuit.consecutiveFailures += 1;
+  circuit.lastFailureAt = now;
+  if (statusCode !== undefined) {
+    circuit.lastFailureStatus = statusCode;
+  }
+  if (reason !== undefined) {
+    circuit.lastFailureReason = reason;
+  }
+
+  let openedNow = false;
+  if (prevState === 'half-open' || circuit.consecutiveFailures >= CIRCUIT_BREAKER_THRESHOLD) {
+    circuit.state = 'open';
+    circuit.openedAt = now;
+    openedNow = prevState !== 'open';
+  }
+
+  return {
+    state: circuit.state,
+    openedNow,
+    consecutiveFailures: circuit.consecutiveFailures,
+    threshold: CIRCUIT_BREAKER_THRESHOLD,
+    cooldownMs: CIRCUIT_BREAKER_RESET_MS,
+    lastFailureStatus: circuit.lastFailureStatus,
+  };
 }
 
 /**
  * Record a 429 failure. May trip the circuit to open.
  */
-export function circuitRecord429(provider: string): void {
-  const circuit = getCircuit(provider);
-  circuit.consecutiveFailures += 1;
-  circuit.lastFailureAt = Date.now();
+export function circuitRecord429(provider: string): CircuitFailureResult {
+  return circuitRecordFailure(provider, 429, 'HTTP 429');
+}
 
-  if (circuit.consecutiveFailures >= CIRCUIT_BREAKER_THRESHOLD) {
-    circuit.state = 'open';
-    circuit.openedAt = Date.now();
-  }
+/**
+ * Record a 5xx / timeout failure. May trip the circuit to open.
+ */
+export function circuitRecord5xx(
+  provider: string,
+  statusCode = 500,
+  reason?: string
+): CircuitFailureResult {
+  return circuitRecordFailure(provider, statusCode, reason ?? `HTTP ${statusCode}`);
 }
 
 /**
@@ -157,6 +213,7 @@ export function getCircuitStatus(provider: string): {
   state: CircuitState;
   consecutiveFailures: number;
   cooldownRemainingMs: number;
+  lastFailureStatus?: number;
 } {
   const circuit = getCircuit(provider);
   const cooldownRemainingMs =
@@ -167,6 +224,7 @@ export function getCircuitStatus(provider: string): {
     state: circuit.state,
     consecutiveFailures: circuit.consecutiveFailures,
     cooldownRemainingMs,
+    ...(circuit.lastFailureStatus !== undefined ? { lastFailureStatus: circuit.lastFailureStatus } : {}),
   };
 }
 
@@ -237,6 +295,7 @@ export function getTokenBucketStatus(provider: string): {
 
 export interface RateLimitDecision {
   allowed: boolean;
+  circuitOpen?: boolean;
   reason?: string;
   retryAfterMs?: number;
 }
@@ -251,9 +310,11 @@ export function checkRateLimit(provider: string): RateLimitDecision {
   // Layer 1: Circuit breaker
   if (!circuitAllows(provider)) {
     const status = getCircuitStatus(provider);
+    const lastLabel = status.lastFailureStatus ? `, last HTTP ${status.lastFailureStatus}` : '';
     return {
       allowed: false,
-      reason: `circuit breaker open for ${provider} (${status.consecutiveFailures} consecutive 429s, cooldown ${Math.ceil(status.cooldownRemainingMs / 1000)}s remaining)`,
+      circuitOpen: true,
+      reason: `circuit breaker open for ${provider} (${status.consecutiveFailures} consecutive failures${lastLabel}, cooldown ${Math.ceil(status.cooldownRemainingMs / 1000)}s remaining)`,
       retryAfterMs: status.cooldownRemainingMs,
     };
   }
@@ -274,8 +335,16 @@ export function checkRateLimit(provider: string): RateLimitDecision {
  * Record a 429 response from the upstream provider.
  * Updates circuit breaker state.
  */
-export function record429(provider: string): void {
-  circuitRecord429(provider);
+export function record429(provider: string): CircuitFailureResult {
+  return circuitRecord429(provider);
+}
+
+/**
+ * Record a 5xx or timeout failure from the upstream provider.
+ * Updates circuit breaker state.
+ */
+export function record5xx(provider: string, statusCode = 500, reason?: string): CircuitFailureResult {
+  return circuitRecord5xx(provider, statusCode, reason);
 }
 
 /**
@@ -284,6 +353,11 @@ export function record429(provider: string): void {
  */
 export function recordSuccess(provider: string): void {
   circuitRecordSuccess(provider);
+}
+
+export function __resetRateLimiterForTests(): void {
+  circuits.clear();
+  buckets.clear();
 }
 
 /**

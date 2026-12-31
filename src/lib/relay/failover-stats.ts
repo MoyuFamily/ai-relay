@@ -8,6 +8,7 @@
 
 import { getKV } from '../admin/admin-config';
 import { runAfterResponse } from '../cf-env';
+import { sendFailoverSurgeAlert } from '../webhooks';
 
 export interface FailoverEvent {
   ts: string;
@@ -32,6 +33,59 @@ export interface FailoverStatsSummary {
 const FAILOVER_TOTAL_KEY = 'stats:failover:total';
 const FAILOVER_EVENTS_KEY = 'stats:failover:events';
 const MAX_RECENT_EVENTS = 20;
+
+const DEFAULT_FAILOVER_SURGE_THRESHOLD = 5;
+const DEFAULT_FAILOVER_SURGE_WINDOW_MS = 5 * 60_000; // 5 minutes
+
+const failoverSurgeWindows: Map<string, number[]> = ((globalThis as any).__aiRelayFailoverSurgeWindows ??=
+  new Map<string, number[]>());
+
+function getFailoverSurgeThreshold(): number {
+  const raw = process.env.RELAY_FAILOVER_SURGE_THRESHOLD;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_FAILOVER_SURGE_THRESHOLD;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_FAILOVER_SURGE_THRESHOLD;
+  return Math.floor(parsed); // 0 disables surge alert
+}
+
+function getFailoverSurgeWindowMs(): number {
+  const raw = process.env.RELAY_FAILOVER_SURGE_WINDOW_MS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_FAILOVER_SURGE_WINDOW_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 10_000) return DEFAULT_FAILOVER_SURGE_WINDOW_MS;
+  return Math.floor(parsed);
+}
+
+function trackFailoverSurge(fromProvider: string, now = Date.now()): {
+  triggered: boolean;
+  count: number;
+  threshold: number;
+  windowMinutes: number;
+} {
+  const threshold = getFailoverSurgeThreshold();
+  const windowMs = getFailoverSurgeWindowMs();
+  const windowMinutes = Math.max(1, Math.round(windowMs / 60_000));
+  if (threshold <= 0) {
+    return { triggered: false, count: 0, threshold: 0, windowMinutes };
+  }
+
+  const cutoff = now - windowMs;
+  const existing = failoverSurgeWindows.get(fromProvider) || [];
+  const next = existing.filter((ts) => ts >= cutoff);
+  next.push(now);
+  failoverSurgeWindows.set(fromProvider, next);
+
+  return {
+    triggered: next.length >= threshold,
+    count: next.length,
+    threshold,
+    windowMinutes,
+  };
+}
+
+export function __resetFailoverSurgeForTests(): void {
+  failoverSurgeWindows.clear();
+}
 
 function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
@@ -82,7 +136,25 @@ export function recordFailoverSaved(input: {
   toProvider: string;
   reason?: string;
 }): void {
+  const surge = trackFailoverSurge(input.fromProvider);
+
   runAfterResponse(async () => {
+    if (surge.triggered) {
+      try {
+        await sendFailoverSurgeAlert({
+          fromProvider: input.fromProvider,
+          toProvider: input.toProvider,
+          model: input.model,
+          count: surge.count,
+          threshold: surge.threshold,
+          windowMinutes: surge.windowMinutes,
+          reason: input.reason,
+        });
+      } catch {
+        // Never impact relay traffic or stats persistence
+      }
+    }
+
     try {
       const kv = await getKV();
       if (!kv) return;

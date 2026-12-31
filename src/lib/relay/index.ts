@@ -13,9 +13,17 @@ export { transformToAnthropic, buildHeaders } from './transform';
 export {
   checkRateLimit,
   record429,
+  record5xx,
   recordSuccess,
   getRateLimiterStats,
   getBackoffDelay,
 } from './rate-limiter';
 export { getConcurrencyStats, getDefaultMaxConcurrent, getDefaultMaxQueue } from './concurrency';
-export { validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader, getDefaultMaxRequestBytes } from './validation';
+export {
+  validateBase64ImageSizes,
+  validateRequestSize,
+  validateContentLengthHeader,
+  getDefaultMaxRequestBytes,
+  getDefaultMaxInlineImageBytes,
+  getMaxInlineImageBytes,
+} from './validation';
