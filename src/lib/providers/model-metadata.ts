@@ -12,6 +12,10 @@ import type { ModelInfo } from './types';
 
 const NON_CHAT_PATTERN = /(embed|rerank|whisper|tts|audio|speech|transcribe|moderation|dall-e|image|flux|stable-diffusion|midjourney|cogview|wanx)/i;
 const VISION_HINT_PATTERN = /(vision|[-_]vl\b|omni|multimodal|pixtral|llama-4)/i;
+/** Explicit text-only naming suffix/token guard so models like `evomap-gpt-6-text` are never misclassified as vision. */
+const TEXT_ONLY_HINT_PATTERN = /(?:^|[-_])text(?:-only)?(?:$|[-_])/i;
+/** Confirmed vendor-prefixed GPT relay namespaces verified to mirror OpenAI multimodal models. */
+const CONFIRMED_GPT_RELAY_PREFIX_PATTERN = /^evomap[-_]/;
 
 interface InferredDefaults {
   contextWindow: number;
@@ -110,42 +114,49 @@ function inferFamilyDefaults(modelId: string): InferredDefaults {
     };
   }
 
-  if (/^gpt-6/.test(bare)) {
+  // Normalize only confirmed OpenAI-compatible relay prefixes (e.g. `evomap-gpt-6-luna`),
+  // never arbitrary unknown vendor prefixes such as `vendor-gpt-6-text`.
+  const normalizedGptBare = CONFIRMED_GPT_RELAY_PREFIX_PATTERN.test(bare)
+    ? bare.replace(CONFIRMED_GPT_RELAY_PREFIX_PATTERN, '')
+    : bare;
+  const isTextOnlyModel = TEXT_ONLY_HINT_PATTERN.test(bare);
+
+  if (/^gpt-6(?:\b|[-.])/.test(normalizedGptBare)) {
     return {
       contextWindow: 1_000_000,
       maxOutput: 128_000,
       supportsStream: true,
-      supportsVision: true,
+      supportsVision: !isTextOnlyModel,
       supportsTools: true,
     };
   }
 
-  if (/^gpt-5/.test(bare)) {
+  if (/^gpt-5(?:\b|[-.])/.test(normalizedGptBare)) {
     return {
       contextWindow: 400_000,
       maxOutput: 128_000,
       supportsStream: true,
-      supportsVision: true,
+      supportsVision: !isTextOnlyModel,
       supportsTools: true,
     };
   }
 
-  if (/^(o3|o4)\b/.test(bare) || /^(o3|o4)-/.test(bare)) {
+  if (/^(o3|o4)(?:\b|-)/.test(normalizedGptBare)) {
     return {
       contextWindow: 200_000,
       maxOutput: 100_000,
       supportsStream: true,
-      supportsVision: true,
+      supportsVision: !isTextOnlyModel,
       supportsTools: true,
     };
   }
 
-  if (/^(gpt-|chatgpt-|o1\b|o1-)/.test(bare)) {
+  if (/^(gpt-|chatgpt-|o1\b|o1-)/.test(normalizedGptBare)) {
     return {
       contextWindow: 128_000,
       maxOutput: 16_384,
       supportsStream: true,
-      supportsVision: true,
+      supportsVision: !isTextOnlyModel,
       supportsTools: true,
     };
   }

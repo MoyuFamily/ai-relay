@@ -49,12 +49,12 @@ export interface DailyReportData {
 
 export interface AlertData {
   provider: string;
-  metric: 'requests' | 'tokens' | 'key_health' | 'low_balance';
+  metric: 'requests' | 'tokens' | 'key_health' | 'low_balance' | 'circuit_open' | 'failover_surge';
   currentValue: number;
   threshold: number;
   exceededBy: number;           // percentage over threshold
   date: string;
-  detail?: string;              // Optional contextual description (key hash, status, balance)
+  detail?: string;              // Optional contextual description (key hash, status, balance, circuit/failover)
 }
 
 // Result of sending a webhook

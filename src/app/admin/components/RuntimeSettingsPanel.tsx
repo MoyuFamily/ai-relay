@@ -11,6 +11,7 @@ interface RuntimeSettingsData {
   maxConcurrent?: number | null;
   maxQueue?: number | null;
   maxRequestBytes?: number | null;
+  maxInlineImageBytes?: number | null;
   enableRequestLogs?: boolean | null;
   requestLogsMaxEntries?: number | null;
   allowLocalKeySync?: boolean | null;
@@ -33,6 +34,7 @@ interface EnvDefaults {
   maxConcurrent: number;
   maxQueue: number;
   maxRequestBytes: number;
+  maxInlineImageBytes: number;
   enableRequestLogs: boolean;
   requestLogsMaxEntries: number;
   allowLocalKeySync: boolean;
@@ -80,6 +82,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
   const [maxConcurrent, setMaxConcurrent] = useState('');
   const [maxQueue, setMaxQueue] = useState('');
   const [maxRequestBytes, setMaxRequestBytes] = useState('');
+  const [maxInlineImageBytes, setMaxInlineImageBytes] = useState('');
   const [enableRequestLogs, setEnableRequestLogs] = useState<'default' | 'true' | 'false'>('default');
   const [requestLogsMaxEntries, setRequestLogsMaxEntries] = useState('');
   const [allowLocalKeySync, setAllowLocalKeySync] = useState<'default' | 'true' | 'false'>('default');
@@ -98,6 +101,21 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
 
   const isZh = lang === 'zh';
 
+  const effectiveMaxRequestBytes =
+    maxRequestBytes.trim() !== '' && Number.isFinite(Number(maxRequestBytes.trim()))
+      ? Number(maxRequestBytes.trim())
+      : (defaults?.maxRequestBytes ?? 10 * 1024 * 1024);
+  const effectiveMaxInlineImageBytes =
+    maxInlineImageBytes.trim() !== '' && Number.isFinite(Number(maxInlineImageBytes.trim()))
+      ? Number(maxInlineImageBytes.trim())
+      : (defaults?.maxInlineImageBytes ?? 1024 * 1024);
+  const estimatedEncodedImageBytes =
+    effectiveMaxInlineImageBytes > 0 ? Math.ceil((effectiveMaxInlineImageBytes * 4) / 3) : 0;
+  const imageExceedsRequestCap =
+    effectiveMaxInlineImageBytes > 0 &&
+    effectiveMaxRequestBytes > 0 &&
+    estimatedEncodedImageBytes > effectiveMaxRequestBytes;
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     try {
@@ -115,6 +133,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
       setMaxConcurrent(s.maxConcurrent !== undefined && s.maxConcurrent !== null ? String(s.maxConcurrent) : '');
       setMaxQueue(s.maxQueue !== undefined && s.maxQueue !== null ? String(s.maxQueue) : '');
       setMaxRequestBytes(s.maxRequestBytes !== undefined && s.maxRequestBytes !== null ? String(s.maxRequestBytes) : '');
+      setMaxInlineImageBytes(s.maxInlineImageBytes !== undefined && s.maxInlineImageBytes !== null ? String(s.maxInlineImageBytes) : '');
       setEnableRequestLogs(typeof s.enableRequestLogs === 'boolean' ? String(s.enableRequestLogs) as 'true' | 'false' : 'default');
       setRequestLogsMaxEntries(s.requestLogsMaxEntries !== undefined && s.requestLogsMaxEntries !== null ? String(s.requestLogsMaxEntries) : '');
       setAllowLocalKeySync(typeof s.allowLocalKeySync === 'boolean' ? String(s.allowLocalKeySync) as 'true' | 'false' : 'default');
@@ -151,6 +170,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
         maxConcurrent: maxConcurrent.trim() === '' ? null : Number(maxConcurrent.trim()),
         maxQueue: maxQueue.trim() === '' ? null : Number(maxQueue.trim()),
         maxRequestBytes: maxRequestBytes.trim() === '' ? null : Number(maxRequestBytes.trim()),
+        maxInlineImageBytes: maxInlineImageBytes.trim() === '' ? null : Number(maxInlineImageBytes.trim()),
         enableRequestLogs: enableRequestLogs === 'default' ? null : enableRequestLogs === 'true',
         requestLogsMaxEntries: requestLogsMaxEntries.trim() === '' ? null : Number(requestLogsMaxEntries.trim()),
         allowLocalKeySync: allowLocalKeySync === 'default' ? null : allowLocalKeySync === 'true',
@@ -466,7 +486,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
 
             <div>
               <label style={labelStyle}>
-                {isZh ? '请求体大小上限 (bytes，0=不限)' : 'Max Request Body (bytes, 0=off)'}
+                {isZh ? '请求体软上限 (UTF-8 bytes，0=关软限/保留100MiB硬顶)' : 'Max Request Body Soft Cap (UTF-8 bytes, 0=100MiB hard cap)'}
               </label>
               <input
                 type="number"
@@ -475,6 +495,36 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
                 placeholder={defaults ? `${isZh ? '默认' : 'Default'}: ${defaults.maxRequestBytes}` : '10485760'}
                 style={inputStyle}
               />
+              <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '0.25rem', lineHeight: 1.35 }}>
+                {isZh
+                  ? '完整 JSON UTF-8 字节（base64 图片膨胀约 33%）；Vercel 平台固定 ~4.5MiB，≥8MiB 大图请用 VPS/Node。'
+                  : 'Full JSON UTF-8 bytes (base64 expands ~33%). Vercel enforces ~4.5MiB at platform edge; use VPS/Node for >=8MiB payloads.'}
+              </div>
+            </div>
+
+            <div>
+              <label style={labelStyle}>
+                {isZh ? '单张内联图片上限 (解码后 bytes，0=不限)' : 'Max Inline Image (decoded bytes, 0=off)'}
+              </label>
+              <input
+                type="number"
+                value={maxInlineImageBytes}
+                onChange={(e) => setMaxInlineImageBytes(e.target.value)}
+                placeholder={defaults ? `${isZh ? '默认' : 'Default'}: ${defaults.maxInlineImageBytes}` : '1048576'}
+                style={inputStyle}
+              />
+              <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '0.25rem', lineHeight: 1.35 }}>
+                {isZh
+                  ? '默认 1MiB（保护 Vercel ~4.5MiB 与通用实例）；VPS 高清视觉（如 Teacher 3.6MB 原图）请显式配 5242880（5MiB）并保持总请求体 ≥ 10MiB。Cloudflare Workers 跳过逐图扫描仅校总上限。'
+                  : 'Default 1MiB protects Vercel (~4.5MiB ceiling) & general relays. For HD vision on VPS/Node (e.g. 3.6MB images), set 5242880 (5MiB) with maxRequestBytes >= 10MiB. Cloudflare Workers skips per-image scan.'}
+              </div>
+              {imageExceedsRequestCap && (
+                <div style={{ fontSize: '0.74rem', color: '#fbbf24', marginTop: '0.3rem', lineHeight: 1.35 }}>
+                  {isZh
+                    ? `⚠️ 当前单图解码上限 (${(effectiveMaxInlineImageBytes / (1024 * 1024)).toFixed(2)}MiB) 经 base64 编码约 ${(estimatedEncodedImageBytes / (1024 * 1024)).toFixed(2)}MiB，已超过总请求体上限 (${(effectiveMaxRequestBytes / (1024 * 1024)).toFixed(2)}MiB)，大图会被总上限提前拦截。`
+                    : `⚠️ Encoded image (~${(estimatedEncodedImageBytes / (1024 * 1024)).toFixed(2)}MiB) exceeds maxRequestBytes (${(effectiveMaxRequestBytes / (1024 * 1024)).toFixed(2)}MiB); raise maxRequestBytes accordingly.`}
+                </div>
+              )}
             </div>
 
             <div>

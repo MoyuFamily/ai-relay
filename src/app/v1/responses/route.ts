@@ -10,14 +10,15 @@
 // ============================================================
 
 import { NextRequest } from 'next/server';
-import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader } from '@/lib/relay';
+import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader, readRequestTextWithLimit } from '@/lib/relay';
 import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
-import { RelayError } from '@/lib/errors';
+import { RelayError, RELAY_ERROR_CATEGORY_HEADER, normalizeUpstreamErrorResponse, type RelayErrorCategory } from '@/lib/errors';
 import { createUsageEvent, getBatchRecorder, type UsageStorage } from '@/lib/usage';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
 import { isCloudflareSync, runAfterResponse, createAfterStreamHook, type AfterStreamHook } from '@/lib/cf-env';
+import { getRuntimeSettings } from '@/lib/admin/runtime-settings';
 
 export const runtime = 'nodejs';
 // Vercel Hobby (Fluid Compute) supports up to 300s maxDuration.
@@ -274,151 +275,167 @@ function wrapStreamWithUsageTracking(
  * OpenAI Responses API endpoint.
  * Routes requests to the appropriate upstream provider based on model prefix.
  */
+function buildResponsesErrorResponse(
+  status: number,
+  message: string,
+  type: string,
+  traceId: string,
+  category: RelayErrorCategory,
+  extraHeaders?: Record<string, string>
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message,
+        type,
+        code: status,
+        category,
+      },
+    }),
+    {
+      status,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Request-ID': traceId,
+        [RELAY_ERROR_CATEGORY_HEADER]: category,
+        ...extraHeaders,
+      },
+    }
+  );
+}
+
 export async function POST(request: NextRequest) {
-  const traceId = request.headers.get('x-request-id') || `trace_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const incomingTraceId = request.headers.get('x-request-id')?.trim();
+  const traceId = incomingTraceId || `trace_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const routeStartTime = Date.now();
   let requestedModel: string | undefined;
 
   // 1. Validate authentication first so unauthenticated 401s never touch storage or buffer body
   if (!(await validateAuth(request))) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Invalid API key. Provide a valid key in the Authorization header.',
-          type: 'authentication_error',
-          code: 401,
-        },
-      }),
-      { status: 401, headers: { 'Content-Type': 'application/json' } }
+    return buildResponsesErrorResponse(
+      401,
+      'Invalid API key. Provide a valid key in the Authorization header.',
+      'authentication_error',
+      traceId,
+      'relay_auth'
     );
   }
 
-  // 1.5. Cheap O(1) Content-Length pre-check before buffering request body
+  // 1.5. Warm RuntimeSettings (cache hit when warm) then run O(1) Content-Length pre-check
+  await getRuntimeSettings().catch(() => {});
   const headerSizeCheck = validateContentLengthHeader(request.headers);
   if (!headerSizeCheck.valid) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: headerSizeCheck.error,
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json', 'X-Request-ID': traceId } }
+    return buildResponsesErrorResponse(
+      400,
+      headerSizeCheck.error || 'Request body too large.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
-  // 2. Initialize usage storage in parallel with reading request body
+  // 2. Initialize usage storage in parallel with bounded streaming body read (exact UTF-8 bytes)
   const onCloudflare = isCloudflareSync();
   const [usageStorage, rawBodyResult] = await Promise.all([
     createUsageStorage(),
-    request.text().then(
-      (text) => ({ ok: true as const, text }),
-      () => ({ ok: false as const, text: '' })
-    ),
+    readRequestTextWithLimit(request),
   ]);
   if (!onCloudflare) {
     batchRecorder.setStorage(usageStorage as any);
   }
 
-  let body;
-  let rawBody: string | undefined;
-  try {
-    if (!rawBodyResult.ok) throw new Error('Failed to read body');
-    rawBody = rawBodyResult.text;
-    body = JSON.parse(rawBody);
-    requestedModel = body?.model;
-  } catch {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Invalid JSON in request body.',
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+  if (!rawBodyResult.ok) {
+    if (rawBodyResult.reason === 'too_large') {
+      return buildResponsesErrorResponse(
+        400,
+        rawBodyResult.error,
+        'invalid_request_error',
+        traceId,
+        'upstream_invalid_request'
+      );
+    }
+    return buildResponsesErrorResponse(
+      400,
+      'Invalid JSON in request body.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
-  const totalSizeCheck = validateRequestSize(rawBody?.length ?? 0);
+  let body;
+  const rawBody: string = rawBodyResult.text;
+  try {
+    body = JSON.parse(rawBody);
+    requestedModel = body?.model;
+  } catch {
+    return buildResponsesErrorResponse(
+      400,
+      'Invalid JSON in request body.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
+    );
+  }
+
+  const totalSizeCheck = validateRequestSize(rawBodyResult.byteLength);
   const sizeCheck = !totalSizeCheck.valid
     ? totalSizeCheck
     : onCloudflare
       ? totalSizeCheck
       : validateBase64ImageSizes(body);
   if (!sizeCheck.valid) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: sizeCheck.error,
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json', 'X-Request-ID': traceId } }
+    return buildResponsesErrorResponse(
+      400,
+      sizeCheck.error || 'Request payload exceeds size limit.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   // 3. Validate required fields
   if (!body.model) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Missing required field: model.',
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    return buildResponsesErrorResponse(
+      400,
+      'Missing required field: model.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   if (body.input === undefined || body.input === null) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Missing required field: input.',
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    return buildResponsesErrorResponse(
+      400,
+      'Missing required field: input.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   if ((typeof body.input === 'string' && body.input.length === 0) ||
       (Array.isArray(body.input) && body.input.length === 0)) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Field "input" must not be empty.',
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    return buildResponsesErrorResponse(
+      400,
+      'Field "input" must not be empty.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   // 3.5. Check rate limits (quota)
   const quota = await usageStorage.checkQuota(true);
   if (!quota.allowed) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: `Rate limit exceeded. Daily: ${quota.dailyUsed}/${quota.dailyLimit}, Monthly: ${quota.monthlyUsed}/${quota.monthlyLimit}. Retry after ${quota.retryAfter}s.`,
-          type: 'rate_limit_error',
-          code: 429,
-        },
-      }),
-      {
-        status: 429,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': String(quota.retryAfter || 60),
-        },
-      }
+    return buildResponsesErrorResponse(
+      429,
+      `Rate limit exceeded. Daily: ${quota.dailyUsed}/${quota.dailyLimit}, Monthly: ${quota.monthlyUsed}/${quota.monthlyLimit}. Retry after ${quota.retryAfter}s.`,
+      'rate_limit_error',
+      traceId,
+      'relay_quota',
+      { 'Retry-After': String(quota.retryAfter || 60) }
     );
   }
 
@@ -600,14 +617,23 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      return new Response(responseBody, {
+      let outBody = responseBody;
+      const responseHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Relay-Provider': provider.name,
+        'X-Relay-Key': apiKey.hash,
+        'X-Request-ID': traceId,
+      };
+      if (!response.ok) {
+        const normalized = normalizeUpstreamErrorResponse(response.status, responseBody, { format: 'openai' });
+        outBody = normalized.body;
+        responseHeaders['Content-Type'] = normalized.contentType;
+        responseHeaders[RELAY_ERROR_CATEGORY_HEADER] = normalized.category;
+      }
+
+      return new Response(outBody, {
         status: response.status,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Relay-Provider': provider.name,
-          'X-Relay-Key': apiKey.hash,
-          'X-Request-ID': traceId,
-        },
+        headers: responseHeaders,
       });
     }
   } catch (error) {
@@ -626,9 +652,7 @@ export async function POST(request: NextRequest) {
           errorMessage: error.message,
         })
       );
-      const res = error.toResponse();
-      res.headers.set('X-Request-ID', traceId);
-      return res;
+      return error.toResponse(traceId);
     }
 
     // Handle Responses API specific errors (e.g., Anthropic provider not supported)
@@ -646,15 +670,12 @@ export async function POST(request: NextRequest) {
           errorMessage: error.message,
         })
       );
-      return new Response(
-        JSON.stringify({
-          error: {
-            message: error.message,
-            type: 'invalid_request_error',
-            code: 400,
-          },
-        }),
-        { status: 400, headers: { 'Content-Type': 'application/json', 'X-Request-ID': traceId } }
+      return buildResponsesErrorResponse(
+        400,
+        error.message,
+        'invalid_request_error',
+        traceId,
+        'upstream_invalid_request'
       );
     }
 
@@ -672,15 +693,6 @@ export async function POST(request: NextRequest) {
         errorMessage: error instanceof Error ? error.message : String(error),
       })
     );
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Internal relay error.',
-          type: 'server_error',
-          code: 500,
-        },
-      }),
-      { status: 500, headers: { 'Content-Type': 'application/json', 'X-Request-ID': traceId } }
-    );
+    return buildResponsesErrorResponse(500, 'Internal relay error.', 'server_error', traceId, 'relay_unavailable');
   }
 }

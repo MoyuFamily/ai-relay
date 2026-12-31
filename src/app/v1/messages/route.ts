@@ -5,15 +5,16 @@
 // ============================================================
 
 import { NextRequest } from 'next/server';
-import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader } from '@/lib/relay';
+import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader, readRequestTextWithLimit } from '@/lib/relay';
 import { transformOpenAIToAnthropic } from '@/lib/relay/transform';
 import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
-import { RelayError } from '@/lib/errors';
+import { RelayError, RELAY_ERROR_CATEGORY_HEADER, normalizeUpstreamErrorResponse, type RelayErrorCategory } from '@/lib/errors';
 import { createUsageEvent, getBatchRecorder, type UsageStorage } from '@/lib/usage';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
 import { chunkHasUsage, jsonStringFieldLength, createByteCountingStream, estimateCompletionTokensFromStreamBytes } from '@/lib/usage/stream-usage';
 import { isCloudflareSync, runAfterResponse, createAfterStreamHook, type AfterStreamHook } from '@/lib/cf-env';
+import { getRuntimeSettings } from '@/lib/admin/runtime-settings';
 import type { AnthropicMessagesRequest } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -24,15 +25,29 @@ const batchRecorder = getBatchRecorder();
 
 const CHARS_PER_TOKEN = 4;
 
-function jsonError(status: number, message: string, type = 'invalid_request_error'): Response {
+function jsonError(
+  status: number,
+  message: string,
+  type = 'invalid_request_error',
+  traceId?: string,
+  category?: RelayErrorCategory,
+  extraHeaders?: Record<string, string>
+): Response {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(traceId ? { 'X-Request-ID': traceId } : {}),
+    ...(category ? { [RELAY_ERROR_CATEGORY_HEADER]: category } : {}),
+    ...extraHeaders,
+  };
   return new Response(
     JSON.stringify({
       error: {
         type,
         message,
+        ...(category ? { category } : {}),
       },
     }),
-    { status, headers: { 'Content-Type': 'application/json' } }
+    { status, headers }
   );
 }
 
@@ -520,69 +535,86 @@ function validateBody(body: Partial<AnthropicMessagesRequest>): string | null {
 }
 
 export async function POST(request: NextRequest) {
-  const traceId = request.headers.get('x-request-id') || `trace_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const incomingTraceId = request.headers.get('x-request-id')?.trim();
+  const traceId = incomingTraceId || `trace_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const routeStartTime = Date.now();
 
   if (!(await validateAuth(request))) {
-    return jsonError(401, 'Invalid API key. Provide a valid key in the Authorization or x-api-key header.', 'authentication_error');
+    return jsonError(
+      401,
+      'Invalid API key. Provide a valid key in the Authorization or x-api-key header.',
+      'authentication_error',
+      traceId,
+      'relay_auth'
+    );
   }
 
+  await getRuntimeSettings().catch(() => {});
   const headerSizeCheck = validateContentLengthHeader(request.headers);
   if (!headerSizeCheck.valid) {
-    return jsonError(400, headerSizeCheck.error || 'Request body too large.');
+    return jsonError(
+      400,
+      headerSizeCheck.error || 'Request body too large.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
+    );
   }
 
   const onCloudflare = isCloudflareSync();
   const [usageStorage, rawBodyResult] = await Promise.all([
     createUsageStorage(),
-    request.text().then(
-      (text) => ({ ok: true as const, text }),
-      () => ({ ok: false as const, text: '' })
-    ),
+    readRequestTextWithLimit(request),
   ]);
   if (!onCloudflare) {
     batchRecorder.setStorage(usageStorage as any);
   }
 
-  let body: AnthropicMessagesRequest;
-  let rawBody: string | undefined;
-  try {
-    if (!rawBodyResult.ok) throw new Error('Failed to read body');
-    rawBody = rawBodyResult.text;
-    body = JSON.parse(rawBody);
-  } catch {
-    return jsonError(400, 'Invalid JSON in request body.');
+  if (!rawBodyResult.ok) {
+    if (rawBodyResult.reason === 'too_large') {
+      return jsonError(400, rawBodyResult.error, 'invalid_request_error', traceId, 'upstream_invalid_request');
+    }
+    return jsonError(400, 'Invalid JSON in request body.', 'invalid_request_error', traceId, 'upstream_invalid_request');
   }
 
-  const totalSizeCheck = validateRequestSize(rawBody?.length ?? 0);
+  let body: AnthropicMessagesRequest;
+  const rawBody: string = rawBodyResult.text;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return jsonError(400, 'Invalid JSON in request body.', 'invalid_request_error', traceId, 'upstream_invalid_request');
+  }
+
+  const totalSizeCheck = validateRequestSize(rawBodyResult.byteLength);
   const sizeCheck = !totalSizeCheck.valid
     ? totalSizeCheck
     : onCloudflare
       ? totalSizeCheck
       : validateBase64ImageSizes(body);
   if (!sizeCheck.valid) {
-    return jsonError(400, sizeCheck.error || 'Request payload exceeds size limit.');
+    return jsonError(
+      400,
+      sizeCheck.error || 'Request payload exceeds size limit.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
+    );
   }
 
   const validationError = validateBody(body);
-  if (validationError) return jsonError(400, validationError);
+  if (validationError) {
+    return jsonError(400, validationError, 'invalid_request_error', traceId, 'upstream_invalid_request');
+  }
 
   const quota = await usageStorage.checkQuota(true);
   if (!quota.allowed) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          type: 'rate_limit_error',
-          message: `Rate limit exceeded. Daily: ${quota.dailyUsed}/${quota.dailyLimit}, Monthly: ${quota.monthlyUsed}/${quota.monthlyLimit}. Retry after ${quota.retryAfter}s.`,
-        },
-      }),
-      {
-        status: 429,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': String(quota.retryAfter || 60),
-        },
-      }
+    return jsonError(
+      429,
+      `Rate limit exceeded. Daily: ${quota.dailyUsed}/${quota.dailyLimit}, Monthly: ${quota.monthlyUsed}/${quota.monthlyLimit}. Retry after ${quota.retryAfter}s.`,
+      'rate_limit_error',
+      traceId,
+      'relay_quota',
+      { 'Retry-After': String(quota.retryAfter || 60) }
     );
   }
 
@@ -783,14 +815,23 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    return new Response(responseBody, {
+    let outBody = responseBody;
+    const responseHeaders: Record<string, string> = {
+      'Content-Type': isAnthropic ? (response.headers.get('content-type') || 'application/json') : 'application/json',
+      'X-Relay-Provider': provider.name,
+      'X-Relay-Key': apiKey.hash,
+      'X-Request-ID': traceId,
+    };
+    if (!response.ok) {
+      const normalized = normalizeUpstreamErrorResponse(response.status, responseBody, { format: 'anthropic' });
+      outBody = normalized.body;
+      responseHeaders['Content-Type'] = normalized.contentType;
+      responseHeaders[RELAY_ERROR_CATEGORY_HEADER] = normalized.category;
+    }
+
+    return new Response(outBody, {
       status: response.status,
-      headers: {
-        'Content-Type': isAnthropic ? (response.headers.get('content-type') || 'application/json') : 'application/json',
-        'X-Relay-Provider': provider.name,
-        'X-Relay-Key': apiKey.hash,
-        'X-Request-ID': traceId,
-      },
+      headers: responseHeaders,
     });
   } catch (error) {
     const errLatencyMs = Date.now() - routeStartTime;
@@ -808,9 +849,7 @@ export async function POST(request: NextRequest) {
           errorMessage: error.message,
         })
       );
-      const res = jsonError(error.status, error.message, error.type);
-      res.headers.set('X-Request-ID', traceId);
-      return res;
+      return jsonError(error.status, error.message, error.type, traceId, error.category);
     }
 
     console.error('Anthropic relay error:', error);
@@ -827,8 +866,6 @@ export async function POST(request: NextRequest) {
         errorMessage: error instanceof Error ? error.message : String(error),
       })
     );
-    const res = jsonError(500, 'Internal relay error.', 'server_error');
-    res.headers.set('X-Request-ID', traceId);
-    return res;
+    return jsonError(500, 'Internal relay error.', 'server_error', traceId, 'relay_unavailable');
   }
 }

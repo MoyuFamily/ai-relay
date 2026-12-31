@@ -5,7 +5,7 @@
 
 import { NextRequest } from 'next/server';
 import { requireAdminAuth, getFallbackChain, setFallbackChain, clearFallbackChain } from '@/lib/admin';
-import { getAllProviders } from '@/lib/providers';
+import { getAllProviders, providerSupportsModel } from '@/lib/providers';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -35,10 +35,9 @@ export async function GET(request: NextRequest, { params }: { params: Params }) 
   const chain = await getFallbackChain(provider, staticFallbacks);
   const isOverride = chain.length !== staticFallbacks.length || chain.some((val, idx) => val !== staticFallbacks[idx]);
 
-  // Build available models per provider for the UI
+  // Build available models per provider for the UI (including self for same-provider model downgrades)
   const availableModels: Record<string, { id: string; displayName: string }[]> = {};
   for (const [name, provConfig] of Object.entries(allProviders)) {
-    if (name === provider) continue; // skip self
     availableModels[name] = (provConfig.models || []).map(m => ({ id: m.id, displayName: m.displayName }));
   }
 
@@ -112,10 +111,15 @@ export async function PUT(request: NextRequest, { params }: { params: Params }) 
         { status: 400 }
       );
     }
-    // If a model is specified, validate it exists in the target provider's model list
+    // If a model is specified, validate it is declared or supported (via modelPrefixes / modelMapping)
+    // by the target provider (e.g. `openai:gpt-5.6-luna` via `gpt-` prefix).
     if (modelId) {
-      const targetModels = allProviders[providerName].models || [];
-      if (!targetModels.some(m => m.id === modelId)) {
+      const targetConfig = allProviders[providerName];
+      const targetModels = targetConfig.models || [];
+      const supported =
+        targetModels.some((m) => m.id === modelId) ||
+        providerSupportsModel(targetConfig, modelId.toLowerCase());
+      if (!supported) {
         return Response.json(
           { error: { message: `Invalid model '${modelId}' for provider '${providerName}'. Valid: ${targetModels.map(m => m.id).join(', ')}`, code: 400 } },
           { status: 400 }

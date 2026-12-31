@@ -60,9 +60,19 @@ describe('Fallback Circular Dependency Tests', () => {
       expect(cycle).toEqual(['openai', 'openai']);
     });
 
-    it('should detect a direct self-fallback cycle with model (A -> A:model)', async () => {
-      const cycle = await detectFallbackCycle('openai', ['openai:gpt-5.5']);
-      expect(cycle).toEqual(['openai', 'openai']);
+    it('should allow same-provider different-model downgrade (A -> A:model) while blocking duplicate same-model and cross-provider loops', async () => {
+      // Same-provider explicit model downgrade is valid (e.g. Plan C vision chain)
+      expect(await detectFallbackCycle('openai', ['openai:gpt-5.6-luna'])).toBeNull();
+      expect(await detectFallbackCycle('openai', ['anthropic', 'deepseek', 'openai:gpt-5.6-luna'])).toBeNull();
+
+      // Repeating the exact same provider:model target in a chain is blocked
+      const dupCycle = await detectFallbackCycle('openai', ['openai:gpt-5.6-luna', 'openai:gpt-5.6-luna']);
+      expect(dupCycle).toEqual(['openai:gpt-5.6-luna', 'openai:gpt-5.6-luna']);
+
+      // Cross-provider explicit model loop (openai -> anthropic:m1 -> openai:m2 -> anthropic:m1) is blocked
+      await setFallbackChain('anthropic', ['openai:gpt-6-luna']);
+      const crossModelCycle = await detectFallbackCycle('openai', ['anthropic:claude-sonnet-5-5']);
+      expect(crossModelCycle).toEqual(['anthropic:claude-sonnet-5-5', 'openai:gpt-6-luna', 'anthropic:claude-sonnet-5-5']);
     });
 
     it('should detect a 2-node cycle (A -> B -> A)', async () => {
@@ -102,6 +112,22 @@ describe('Fallback Circular Dependency Tests', () => {
       await expect(setFallbackChain('openai', ['anthropic'])).rejects.toThrow(
         'Circular fallback detected: openai -> anthropic -> openai'
       );
+    });
+
+    it('should reject fallback chains exceeding MAX_FALLBACK_HOPS', async () => {
+      await expect(
+        setFallbackChain('openai', [
+          'openai:gpt-1',
+          'openai:gpt-2',
+          'openai:gpt-3',
+          'openai:gpt-4',
+          'openai:gpt-5',
+          'openai:gpt-6',
+          'openai:gpt-7',
+          'openai:gpt-8',
+          'openai:gpt-9',
+        ])
+      ).rejects.toThrow('maximum allowed hops');
     });
   });
 

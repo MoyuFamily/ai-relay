@@ -9,15 +9,19 @@ import { selectKey, markCooldown, markKeyStatus, recordKeySuccess, getKeyPool } 
 import { recordFailoverSaved } from './failover-stats';
 import { buildHeaders, shouldPreserveClientUserAgent, transformToAnthropic, transformAnthropicToOpenAI } from './transform';
 import { transformGeminiToOpenAI } from './gemini-transform';
-import { RelayError } from '../errors';
+import { RelayError, type RelayErrorCategory } from '../errors';
 import { KVUsageStorage } from '../usage/storage/kv-storage';
 import { createUsageStorage } from '../usage/factory';
 import {
   checkRateLimit,
   record429,
+  record5xx,
   recordSuccess,
+  releaseHalfOpenProbe,
   backoffSleep,
+  type CircuitFailureResult,
 } from './rate-limiter';
+import { sendCircuitBreakerAlert } from '../webhooks';
 import { withConcurrency } from './concurrency';
 import { smartRoute, recordProviderResult, isSmartRoutingConfigured } from '../smart-routing';
 import { isCloudflareSync, runAfterResponse } from '../cf-env';
@@ -314,6 +318,78 @@ function recordError(
   runAfterResponse(() => getErrorStorage().then((s) => s.recordError({ provider, keyHash, statusCode, reason })));
 }
 
+function notifyCircuitOpened(
+  provider: string,
+  outcome: CircuitFailureResult,
+  reason?: string
+): void {
+  if (!outcome.openedNow) return;
+  runAfterResponse(async () => {
+    try {
+      await sendCircuitBreakerAlert({
+        provider,
+        consecutiveFailures: outcome.consecutiveFailures,
+        threshold: outcome.threshold,
+        cooldownMs: outcome.cooldownMs,
+        statusCode: outcome.lastFailureStatus,
+        reason,
+      });
+    } catch {
+      // Never impact relay traffic on webhook errors
+    }
+  });
+}
+
+const MAX_FALLBACK_HOPS = 8;
+
+interface AttemptErrorSummary {
+  provider: string;
+  error: string;
+  category: RelayErrorCategory;
+  isConfigSkip?: boolean;
+}
+
+interface ProviderAttemptResult {
+  result: RelayResult | null;
+  lastError: Error | null;
+  errorCategory: RelayErrorCategory;
+  isConfigSkip?: boolean;
+}
+
+async function resolveTargetAttemptKey(
+  provider: ProviderConfig,
+  rawModel: string
+): Promise<{ targetKey: string; effectiveModel: string }> {
+  const targetModel = await resolveFallbackModel(rawModel, provider.name);
+  const resolvedAlias = await resolveModelAlias(targetModel);
+  const effectiveModel = resolveUpstreamModel(resolvedAlias, provider);
+  return {
+    targetKey: `${provider.name}::${effectiveModel.toLowerCase()}`,
+    effectiveModel,
+  };
+}
+
+function classifyRateLimitBlock(check: ReturnType<typeof checkRateLimit>): RelayErrorCategory {
+  if (!check.circuitOpen) {
+    // Token bucket rate limit
+    return 'upstream_quota';
+  }
+  if (check.lastFailureStatus === 429) {
+    return 'upstream_quota';
+  }
+  return 'relay_unavailable';
+}
+
+function aggregateFallbackErrorCategory(errors: AttemptErrorSummary[]): RelayErrorCategory {
+  const attempted = errors.filter((e) => !e.isConfigSkip);
+  if (attempted.length === 0) return 'relay_unavailable';
+  if (attempted.some((e) => e.category === 'relay_unavailable')) return 'relay_unavailable';
+  if (attempted.every((e) => e.category === 'upstream_invalid_request')) return 'upstream_invalid_request';
+  if (attempted.some((e) => e.category === 'upstream_quota')) return 'upstream_quota';
+  if (attempted.some((e) => e.category === 'upstream_auth')) return 'upstream_auth';
+  return 'relay_unavailable';
+}
+
 async function readErrorSnippet(response: Response | null | undefined): Promise<string> {
   try {
     if (!response || typeof response.text !== 'function') return '';
@@ -370,7 +446,8 @@ export async function relayRequest(
     throw new RelayError(
       `Provider "${pinInfo.pinnedName}" is disabled.`,
       'invalid_request_error',
-      400
+      400,
+      'upstream_invalid_request'
     );
   }
 
@@ -383,7 +460,8 @@ export async function relayRequest(
     throw new RelayError(
       `Unknown model: ${body.model}. Supported prefixes: gpt-, claude-, deepseek-, mimo-`,
       'invalid_request_error',
-      400
+      400,
+      'upstream_invalid_request'
     );
   }
 
@@ -401,7 +479,8 @@ export async function relayRequest(
       throw new RelayError(
         `/v1/messages requires a claude-* model. Got ${body.model} (resolves to ${resolvedRequestedModel}).`,
         'invalid_request_error',
-        400
+        400,
+        'upstream_invalid_request'
       );
     }
   }
@@ -410,7 +489,8 @@ export async function relayRequest(
     throw new RelayError(
       `Responses API is not supported for Anthropic-format providers (${provider.displayName}). Only OpenAI-compatible providers support /v1/responses.`,
       'invalid_request_error',
-      400
+      400,
+      'upstream_invalid_request'
     );
   }
 
@@ -433,7 +513,14 @@ export async function relayRequest(
         }
       }
       const smartFallbacks = routingDecision.fallbackChain
-        .filter((name) => allProviders[name] && allProviders[name].enabled !== false && name !== effectiveProvider.name);
+        .filter((entry) => {
+          const colonIdx = entry.indexOf(':');
+          const name = colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
+          const explicitModel = colonIdx >= 0 ? entry.slice(colonIdx + 1).trim() : '';
+          if (!allProviders[name] || allProviders[name].enabled === false) return false;
+          if (name === effectiveProvider.name && !explicitModel) return false;
+          return true;
+        });
       precomputedFallbackNames = smartFallbacks;
       console.log(`[smart-route] Fallback chain: ${precomputedFallbackNames.join(' → ') || 'none'}`);
     } catch (e) {
@@ -449,9 +536,21 @@ export async function relayRequest(
     }
   }
 
+  // Compute primary `(provider, effectiveModel)` state key lazily only when fallback is needed.
+  let cachedPrimaryTargetKey: string | null = null;
+  const getPrimaryTargetKey = async (): Promise<string> => {
+    if (cachedPrimaryTargetKey !== null) return cachedPrimaryTargetKey;
+    const resolved = await resolveTargetAttemptKey(effectiveProvider, effectiveBody.model);
+    cachedPrimaryTargetKey = resolved.targetKey;
+    return cachedPrimaryTargetKey;
+  };
+
   // Lazy fallback resolver: only consults priority-rule providerOrder, automatic
   // multi-relay pool candidates (same model ordered by Tier -> WRR), and static
   // fallback chains when primary is rate-limited or fails.
+  // Deduplicates by `(provider, effectiveModel)` state key so same-provider model
+  // downgrades (e.g. `openai(gpt-6-luna) -> ... -> openai:gpt-5.6-luna`) are preserved
+  // while same-provider same-model duplicates are eliminated.
   const loadFallbackNames = async (): Promise<string[]> => {
     if (precomputedFallbackNames !== null) {
       return precomputedFallbackNames;
@@ -469,10 +568,19 @@ export async function relayRequest(
         const currentIndex = priorityRule.providerOrder.indexOf(effectiveProvider.name);
         const remaining = currentIndex >= 0
           ? priorityRule.providerOrder.slice(currentIndex + 1)
-          : priorityRule.providerOrder.filter((name) => name !== effectiveProvider.name);
+          : priorityRule.providerOrder.filter((entry) => {
+              const colonIdx = entry.indexOf(':');
+              const name = colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
+              const explicitModel = colonIdx >= 0 ? entry.slice(colonIdx + 1).trim() : '';
+              return name !== effectiveProvider.name || Boolean(explicitModel);
+            });
         if (remaining.length > 0) {
           allProvidersCache = allProvidersCache ?? (await getAllProviders());
-          const resolved = remaining.filter((name) => allProvidersCache![name] && allProvidersCache![name].enabled !== false);
+          const resolved = remaining.filter((entry) => {
+            const colonIdx = entry.indexOf(':');
+            const name = colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
+            return allProvidersCache![name] && allProvidersCache![name].enabled !== false;
+          });
           if (resolved.length > 0) {
             console.log(`[priority-fallback] Using providerOrder: ${resolved.join(' → ')}`);
             precomputedFallbackNames = resolved;
@@ -485,59 +593,78 @@ export async function relayRequest(
     }
 
     // 2. Automatic same-model multi-relay pool (ordered by Tier -> WRR) + static fallback chain
+    allProvidersCache = allProvidersCache ?? (await getAllProviders());
+    const primaryTargetKey = await getPrimaryTargetKey();
     const merged: string[] = [];
-    const seenFb = new Set<string>([effectiveProvider.name]);
-    const pushUnique = (entry: string) => {
+    const seenTargets = new Set<string>([primaryTargetKey]);
+    const pushUnique = async (entry: string) => {
       const colonIdx = entry.indexOf(':');
-      const pName = colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
-      if (!seenFb.has(pName)) {
+      const pName = colonIdx >= 0 ? entry.slice(0, colonIdx).trim() : entry.trim();
+      const explicitModel = colonIdx >= 0 ? entry.slice(colonIdx + 1).trim() : '';
+      const candidateProvider = allProvidersCache?.[pName];
+      const key = candidateProvider
+        ? (await resolveTargetAttemptKey(candidateProvider, explicitModel || effectiveBody.model)).targetKey
+        : `${pName}::${(explicitModel || effectiveBody.model).toLowerCase()}`;
+      if (!seenTargets.has(key)) {
         merged.push(entry);
-        seenFb.add(pName);
+        seenTargets.add(key);
       }
     };
 
+    // Explicit configured fallback chain takes precedence over automatic same-model pool ordering
+    // so operator-defined sequences (e.g. `openai -> hub_linux_do -> evomap_ai -> openai:gpt-5.6-luna`)
+    // are never reordered alphabetically by peer candidates.
+    const staticChain = await adminConfig.getFallbackChain(
+      effectiveProvider.name,
+      effectiveProvider.fallbackProviders || effectiveProvider.fallbackProvider
+    );
+    for (const entry of staticChain) {
+      await pushUnique(entry);
+    }
+
     try {
-      allProvidersCache = allProvidersCache ?? (await getAllProviders());
       const poolPlan = resolveCandidateProvidersFromData(resolvedRequestedModel, allProvidersCache, null, {
         advanceCounter: true,
       });
       for (const candidate of poolPlan.candidates) {
         if (candidate.name !== effectiveProvider.name) {
-          pushUnique(candidate.name);
+          await pushUnique(candidate.name);
         }
       }
     } catch {
       // Ignore pool lookup failures
     }
 
-    const staticChain = await adminConfig.getFallbackChain(
-      effectiveProvider.name,
-      effectiveProvider.fallbackProviders || effectiveProvider.fallbackProvider
-    );
-    for (const entry of staticChain) {
-      pushUnique(entry);
-    }
-
     precomputedFallbackNames = merged;
     return merged;
   };
 
-  let primaryResult: { result: RelayResult | null; lastError: Error | null } = { result: null, lastError: null };
+  let primaryResult: ProviderAttemptResult = {
+    result: null,
+    lastError: null,
+    errorCategory: 'relay_unavailable',
+  };
 
   // Pre-flight: check rate limiter (token bucket + circuit breaker) — consumes 1 token.
   const rateLimitCheck = checkRateLimit(effectiveProvider.name);
 
   if (!rateLimitCheck.allowed) {
+    const rateLimitCategory = classifyRateLimitBlock(rateLimitCheck);
     const fallbackNames = await loadFallbackNames();
     // If no fallbacks are configured, fail immediately with 429
     if (fallbackNames.length === 0) {
       throw new RelayError(
         rateLimitCheck.reason || 'Rate limit exceeded',
         'rate_limit_error',
-        429
+        429,
+        rateLimitCategory
       );
     }
-    primaryResult.lastError = new Error(rateLimitCheck.reason || 'Rate limit exceeded');
+    primaryResult = {
+      result: null,
+      lastError: new Error(rateLimitCheck.reason || 'Rate limit exceeded'),
+      errorCategory: rateLimitCategory,
+    };
   } else {
     // Select an API key
     const apiKey = await selectKey(effectiveProvider);
@@ -547,7 +674,8 @@ export async function relayRequest(
       const maxRetries = Math.min(pool.keys.length, 3);
 
       // Try primary provider with retries (with concurrency control).
-      // Pass skipFirstRateLimit=true so attempt 0 does not double-consume a token.
+      // Pass skipFirstRateLimit=true so attempt 0 does not double-consume a token,
+      // and forward half-open probe ownership so it is always released/settled cleanly.
       primaryResult = await withConcurrency(
         () => tryProviderWithRetries(
           effectiveProvider,
@@ -560,35 +688,56 @@ export async function relayRequest(
           effectiveRawBody,
           passthroughHeaders,
           clientSignal,
-          true
+          true,
+          rateLimitCheck.halfOpenProbeToken
         )
       );
       if (primaryResult.result) {
         return primaryResult.result;
       }
     } else {
-      primaryResult.lastError = new Error(`No API keys configured for provider: ${effectiveProvider.displayName}`);
+      if (rateLimitCheck.halfOpenProbeToken !== undefined) {
+        releaseHalfOpenProbe(effectiveProvider.name, rateLimitCheck.halfOpenProbeToken);
+      }
+      primaryResult = {
+        result: null,
+        lastError: new Error(`No API keys configured for provider: ${effectiveProvider.displayName}`),
+        errorCategory: 'relay_unavailable',
+        isConfigSkip: true,
+      };
     }
   }
 
   const fallbackNames = await loadFallbackNames();
-  const errors: { provider: string; error: string }[] = [
-    { provider: effectiveProvider.displayName, error: primaryResult.lastError?.message || 'unknown error' },
+  const errors: AttemptErrorSummary[] = [
+    {
+      provider: effectiveProvider.displayName,
+      error: primaryResult.lastError?.message || 'unknown error',
+      category: primaryResult.errorCategory,
+      isConfigSkip: primaryResult.isConfigSkip,
+    },
   ];
 
-  const attemptedProviders = new Set<string>([effectiveProvider.name]);
+  const primaryTargetKey = await getPrimaryTargetKey();
+  const attemptedTargets = new Set<string>([primaryTargetKey]);
   const allProviders = fallbackNames.length > 0 ? (allProvidersCache ?? (await getAllProviders())) : {};
+  let executedFallbacks = 0;
 
   for (const fbEntry of fallbackNames) {
+    if (executedFallbacks >= MAX_FALLBACK_HOPS) {
+      console.warn(`[fallback] Reached max fallback hops (${MAX_FALLBACK_HOPS}), stopping chain`);
+      break;
+    }
+
     // Parse "provider:model" format — model is optional
     const colonIdx = fbEntry.indexOf(':');
-    const fbName = colonIdx >= 0 ? fbEntry.slice(0, colonIdx) : fbEntry;
-    const explicitModel = colonIdx >= 0 ? fbEntry.slice(colonIdx + 1) : null;
+    const fbName = colonIdx >= 0 ? fbEntry.slice(0, colonIdx).trim() : fbEntry.trim();
+    const explicitModel = colonIdx >= 0 ? fbEntry.slice(colonIdx + 1).trim() || null : null;
 
     const fbProvider = allProviders[fbName];
     if (!fbProvider) {
       console.warn(`[fallback] Unknown provider: ${fbName}, skipping`);
-      errors.push({ provider: fbName, error: 'Unknown provider' });
+      errors.push({ provider: fbName, error: 'Unknown provider', category: 'relay_unavailable', isConfigSkip: true });
       continue;
     }
 
@@ -597,34 +746,44 @@ export async function relayRequest(
       continue;
     }
 
-    if (attemptedProviders.has(fbProvider.name)) {
-      console.warn(`[fallback] Provider ${fbProvider.displayName} already attempted in this request, skipping to avoid loop`);
+    // If an explicit model was specified in the fallback entry, override the request model
+    const fbBody = explicitModel ? { ...effectiveBody, model: explicitModel } : effectiveBody;
+    const { targetKey: fbTargetKey, effectiveModel: fbResolvedModel } = await resolveTargetAttemptKey(
+      fbProvider,
+      fbBody.model
+    );
+
+    if (attemptedTargets.has(fbTargetKey)) {
+      console.warn(`[fallback] Target ${fbProvider.displayName} (${fbResolvedModel}) already attempted in this request, skipping to avoid loop`);
       continue;
     }
-    attemptedProviders.add(fbProvider.name);
+    attemptedTargets.add(fbTargetKey);
+    executedFallbacks += 1;
 
     console.log(`Trying fallback: ${fbProvider.displayName}${explicitModel ? ` (model: ${explicitModel})` : ''} (after ${effectiveProvider.displayName} failed)`);
     const fbKey = await selectKey(fbProvider);
     if (!fbKey) {
       console.warn(`[fallback] ${fbProvider.displayName} has no API keys (env: ${fbProvider.envKeyField})`);
-      errors.push({ provider: fbProvider.displayName, error: 'No API keys configured' });
+      errors.push({ provider: fbProvider.displayName, error: 'No API keys configured', category: 'relay_unavailable', isConfigSkip: true });
       continue;
     }
     const fbPool = await getKeyPool(fbProvider);
     const fbMaxRetries = Math.min(fbPool.keys.length, 3);
     if (fbMaxRetries === 0) {
       console.warn(`[fallback] ${fbProvider.displayName} pool is empty, skipping`);
-      errors.push({ provider: fbProvider.displayName, error: 'Key pool empty' });
+      errors.push({ provider: fbProvider.displayName, error: 'Key pool empty', category: 'relay_unavailable', isConfigSkip: true });
       continue;
     }
-
-    // If an explicit model was specified in the fallback entry, override the request model
-    const fbBody = explicitModel ? { ...effectiveBody, model: explicitModel } : effectiveBody;
 
     // Skip Anthropic-format providers for Responses API or Gemini Native (unsupported)
     if ((apiType === 'responses' || apiType === 'geminiNative') && fbProvider.headerFormat === 'anthropic') {
       console.warn(`[fallback] ${fbProvider.displayName} does not support ${apiType}, skipping`);
-      errors.push({ provider: fbProvider.displayName, error: `${apiType} not supported (Anthropic format)` });
+      errors.push({
+        provider: fbProvider.displayName,
+        error: `${apiType} not supported (Anthropic format)`,
+        category: 'upstream_invalid_request',
+        isConfigSkip: true,
+      });
       continue;
     }
 
@@ -634,23 +793,34 @@ export async function relayRequest(
       () => tryProviderWithRetries(fbProvider, fbBody, fbKey, fbMaxRetries, apiType, smartRoutingConfigured, userAgent, undefined, passthroughHeaders, clientSignal)
     );
     if (fbResult.result) {
+      const targetLabel =
+        fbProvider.name === effectiveProvider.name && explicitModel
+          ? `${fbProvider.name}:${explicitModel}`
+          : fbProvider.name;
       recordFailoverSaved({
         model: resolvedRequestedModel,
         fromProvider: effectiveProvider.name,
-        toProvider: fbProvider.name,
+        toProvider: targetLabel,
         reason: primaryResult.lastError?.message,
       });
       return fbResult.result;
     }
-    errors.push({ provider: fbProvider.displayName, error: fbResult.lastError?.message || 'unknown error' });
+    errors.push({
+      provider: fbProvider.displayName,
+      error: fbResult.lastError?.message || 'unknown error',
+      category: fbResult.errorCategory,
+      isConfigSkip: fbResult.isConfigSkip,
+    });
   }
 
-  // All providers failed — report every error
+  // All providers failed — report every error and preserve stable error category
   const detail = errors.map(e => `${e.provider}: ${e.error}`).join('; ');
+  const finalCategory = aggregateFallbackErrorCategory(errors);
   throw new RelayError(
     `All providers failed — ${detail}`,
     'server_error',
-    502
+    502,
+    finalCategory
   );
 }
 
@@ -673,11 +843,22 @@ async function tryProviderWithRetries(
   rawBody?: string,
   passthroughHeaders?: Record<string, string>,
   clientSignal?: AbortSignal,
-  skipFirstRateLimit = false
-): Promise<{ result: RelayResult | null; lastError: Error | null }> {
+  skipFirstRateLimit = false,
+  initialHalfOpenProbeToken?: number
+): Promise<ProviderAttemptResult> {
   let currentKey = initialKey;
   let lastError: Error | null = null;
+  let errorCategory: RelayErrorCategory = 'relay_unavailable';
+  let activeProbeToken: number | undefined = skipFirstRateLimit ? initialHalfOpenProbeToken : undefined;
 
+  const releaseProbeIfHeld = () => {
+    if (activeProbeToken !== undefined) {
+      releaseHalfOpenProbe(provider.name, activeProbeToken);
+      activeProbeToken = undefined;
+    }
+  };
+
+  try {
   const isAnthropic = provider.headerFormat === 'anthropic';
   const isGeminiUpstream = apiType === 'geminiNative' && isGeminiNativeProvider(provider);
   const geminiTranslatedFromOpenAI = apiType === 'geminiNative' && !isGeminiUpstream;
@@ -686,6 +867,8 @@ async function tryProviderWithRetries(
     return {
       result: null,
       lastError: new Error(`Gemini native protocol cannot target Anthropic-format provider (${provider.displayName})`),
+      errorCategory: 'upstream_invalid_request',
+      isConfigSkip: true,
     };
   }
 
@@ -757,12 +940,16 @@ async function tryProviderWithRetries(
           ? getUpstreamResponsesUrl(provider)
           : getUpstreamUrl(provider);
   } catch (error) {
-    return { result: null, lastError: error instanceof Error ? error : new Error(String(error)) };
+    return {
+      result: null,
+      lastError: error instanceof Error ? error : new Error(String(error)),
+      errorCategory: 'upstream_invalid_request',
+    };
   }
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     if (clientSignal?.aborted) {
-      throw new RelayError('Client disconnected.', 'client_closed_request', 499);
+      throw new RelayError('Client disconnected.', 'client_closed_request', 499, 'upstream_invalid_request');
     }
 
     // Exponential backoff between retries (skip on first attempt)
@@ -773,18 +960,24 @@ async function tryProviderWithRetries(
     // Re-check circuit breaker / token bucket before retries (and fallback attempt 0);
     // primary attempt 0 already consumed its token in relayRequest pre-flight.
     if (!(attempt === 0 && skipFirstRateLimit)) {
+      releaseProbeIfHeld();
       const retryCheck = checkRateLimit(provider.name);
       if (!retryCheck.allowed) {
         lastError = new Error(retryCheck.reason || 'Rate limit exceeded');
+        errorCategory = classifyRateLimitBlock(retryCheck);
+        if (retryCheck.circuitOpen) break;
         continue;
       }
+      activeProbeToken = retryCheck.halfOpenProbeToken;
     }
 
     // Select an API key if needed
     if (!currentKey) {
       currentKey = await selectKey(provider);
       if (!currentKey) {
+        releaseProbeIfHeld();
         lastError = new Error(`No API keys configured for provider: ${provider.displayName}`);
+        errorCategory = 'relay_unavailable';
         continue;
       }
     }
@@ -813,18 +1006,23 @@ async function tryProviderWithRetries(
           : null;
         const snippet = await readErrorSnippet(upstreamResponse);
         abortUpstream();
+        errorCategory = 'upstream_quota';
         if (isQuotaExhaustedSnippet(snippet)) {
+          releaseProbeIfHeld();
           const reason = `Quota exhausted (429): ${snippet.slice(0, 120)}`;
           markKeyStatus(provider.name, currentKey, 'exhausted', reason);
           recordError(provider.name, currentKey.hash, 402, reason);
           if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 402);
           lastError = new Error(reason);
         } else {
-          record429(provider.name);
+          const cbOutcome = record429(provider.name, activeProbeToken);
+          activeProbeToken = undefined;
+          notifyCircuitOpened(provider.name, cbOutcome, 'Rate limited by upstream (HTTP 429)');
           markCooldown(currentKey, { is429: true, retryAfterHeader });
           recordError(provider.name, currentKey.hash, 429, 'Rate limited by upstream');
           if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 429);
           lastError = new Error('Rate limited by upstream');
+          if (cbOutcome.state === 'open') break;
         }
         const nextKey = await selectKey(provider);
         if (!nextKey) break;
@@ -838,11 +1036,13 @@ async function tryProviderWithRetries(
       if (upstreamResponse.status === 402) {
         const snippet = await readErrorSnippet(upstreamResponse);
         abortUpstream();
+        releaseProbeIfHeld();
         const reason = snippet ? `Balance/quota exhausted (402): ${snippet.slice(0, 120)}` : 'Balance/quota exhausted (HTTP 402)';
         markKeyStatus(provider.name, currentKey, 'exhausted', reason);
         recordError(provider.name, currentKey.hash, 402, reason);
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 402);
         lastError = new Error(reason);
+        errorCategory = 'upstream_quota';
         const nextKey = await selectKey(provider);
         if (!nextKey) break;
         currentKey = nextKey;
@@ -853,11 +1053,13 @@ async function tryProviderWithRetries(
       if (upstreamResponse.status === 401) {
         const snippet = await readErrorSnippet(upstreamResponse);
         abortUpstream();
+        releaseProbeIfHeld();
         const reason = snippet ? `Auth failed (401): ${snippet.slice(0, 120)}` : 'Auth failed — key invalid or revoked (HTTP 401)';
         markKeyStatus(provider.name, currentKey, 'invalid', reason);
         recordError(provider.name, currentKey.hash, 401, reason);
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 401);
         lastError = new Error('Auth failed — key invalid or expired');
+        errorCategory = 'upstream_auth';
         const nextKey = await selectKey(provider);
         if (!nextKey) break;
         currentKey = nextKey;
@@ -868,15 +1070,18 @@ async function tryProviderWithRetries(
       if (upstreamResponse.status === 403) {
         const snippet = await readErrorSnippet(upstreamResponse);
         abortUpstream();
+        releaseProbeIfHeld();
         if (isQuotaExhaustedSnippet(snippet)) {
           const reason = `Quota exhausted (403): ${snippet.slice(0, 120)}`;
           markKeyStatus(provider.name, currentKey, 'exhausted', reason);
           recordError(provider.name, currentKey.hash, 403, reason);
           lastError = new Error(reason);
+          errorCategory = 'upstream_quota';
         } else {
           markCooldown(currentKey);
           recordError(provider.name, currentKey.hash, 403, 'Auth failed — key forbidden or model restricted');
           lastError = new Error('Auth failed — key invalid or expired');
+          errorCategory = 'upstream_auth';
         }
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 403);
         const nextKey = await selectKey(provider);
@@ -887,14 +1092,20 @@ async function tryProviderWithRetries(
         continue;
       }
 
-      // 5xx → try next key (but don't count as 429 for circuit breaker)
+      // 5xx → count toward provider circuit breaker, cooldown key, and try next key
       if (upstreamResponse.status >= 500) {
         await cancelResponseBody(upstreamResponse);
         abortUpstream();
+        const reason = `Upstream server error (HTTP ${upstreamResponse.status})`;
+        const cbOutcome = record5xx(provider.name, upstreamResponse.status, reason, activeProbeToken);
+        activeProbeToken = undefined;
+        notifyCircuitOpened(provider.name, cbOutcome, reason);
         markCooldown(currentKey);
         recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Upstream server error');
         if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, upstreamResponse.status);
-        lastError = new Error(`Upstream server error (HTTP ${upstreamResponse.status})`);
+        lastError = new Error(reason);
+        errorCategory = 'relay_unavailable';
+        if (cbOutcome.state === 'open') break;
         const nextKey = await selectKey(provider);
         if (!nextKey) break;
         if (nextKey.hash !== currentKey.hash) {
@@ -904,12 +1115,19 @@ async function tryProviderWithRetries(
         continue;
       }
 
-      // Success → record in rate limiter & reset key 429 backoff streak
-      recordKeySuccess(currentKey);
-      recordSuccess(provider.name);
+      // Only genuine 2xx responses prove provider health and reset the circuit breaker
+      // & key 429 streak. Request-level 4xx (e.g. 400/404/422) pass through to the client
+      // without clearing consecutive 429/5xx failure counts or closing a half-open circuit.
+      if (upstreamResponse.ok) {
+        recordKeySuccess(currentKey);
+        recordSuccess(provider.name, activeProbeToken);
+        activeProbeToken = undefined;
 
-      if (smartRoutingConfigured) {
-        recordProviderResult(provider.name, true, latencyMs, upstreamResponse.status);
+        if (smartRoutingConfigured) {
+          recordProviderResult(provider.name, true, latencyMs, upstreamResponse.status);
+        }
+      } else {
+        releaseProbeIfHeld();
       }
 
       // NOTE: Usage tracking is done in the route handler, not here.
@@ -924,31 +1142,39 @@ async function tryProviderWithRetries(
           abortUpstream,
         },
         lastError,
+        errorCategory,
       };
     } catch (error) {
       if (error instanceof ClientDisconnectedError) {
-        throw new RelayError('Client disconnected.', 'client_closed_request', 499);
+        throw new RelayError('Client disconnected.', 'client_closed_request', 499, 'upstream_invalid_request');
       }
       lastError = error instanceof Error ? error : new Error(String(error));
+      errorCategory = 'relay_unavailable';
       if (smartRoutingConfigured) recordProviderResult(provider.name, false, Date.now() - startTime);
       if (error instanceof UpstreamTimeoutError) {
+        const timeoutReason = `Upstream timeout after ${error.timeoutMs}ms`;
+        const cbOutcome = record5xx(provider.name, 504, timeoutReason, activeProbeToken);
+        activeProbeToken = undefined;
+        notifyCircuitOpened(provider.name, cbOutcome, timeoutReason);
         if (currentKey) {
           markCooldown(currentKey);
-          recordError(provider.name, currentKey.hash, 504, `Upstream timeout after ${error.timeoutMs}ms`);
+          recordError(provider.name, currentKey.hash, 504, timeoutReason);
         }
         // When RELAY_FALLBACK_ON_TIMEOUT=true (useful with short custom TTFB
         // timeouts on 300s Vercel Fluid Compute / VPS / 90s CF), fall through
         // to let relayRequest try the next fallback provider. Otherwise fail
         // fast with structured 504 before platform limits kill the function.
         if (shouldFallbackOnTimeout()) {
-          return { result: null, lastError };
+          return { result: null, lastError, errorCategory: 'relay_unavailable' };
         }
         throw new RelayError(
           `${provider.displayName} timed out after ${error.timeoutMs}ms while waiting for upstream response.`,
           'upstream_error',
-          504
+          504,
+          'relay_unavailable'
         );
       }
+      releaseProbeIfHeld();
       if (currentKey) {
         markCooldown(currentKey);
         const nextKey = await selectKey(provider);
@@ -960,5 +1186,8 @@ async function tryProviderWithRetries(
     }
   }
 
-  return { result: null, lastError };
+  return { result: null, lastError, errorCategory };
+  } finally {
+    releaseProbeIfHeld();
+  }
 }

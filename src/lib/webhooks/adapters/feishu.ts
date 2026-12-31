@@ -61,32 +61,59 @@ function buildDailyReportCard(msg: WebhookMessage): unknown {
   };
 }
 
+const ALERT_METRIC_LABELS: Record<import('../types').AlertData['metric'], string> = {
+  requests: '请求数',
+  tokens: 'Tokens',
+  key_health: 'Key 健康',
+  low_balance: '账户余额',
+  circuit_open: '熔断触发',
+  failover_surge: 'Failover 激增',
+};
+
 function buildAlertCard(msg: WebhookMessage): unknown {
   const a = msg.data as import('../types').AlertData;
-  const metricLabel = a.metric === 'requests' ? '请求数' : 'Tokens';
-  const color = a.exceededBy >= 50 ? 'red' : 'orange';
-  const icon = a.exceededBy >= 50 ? '🔴' : '🟡';
+  const metricLabel = ALERT_METRIC_LABELS[a.metric] || a.metric;
+  const isCritical = a.metric === 'circuit_open' || a.metric === 'key_health' || a.exceededBy >= 50;
+  const color = isCritical ? 'red' : 'orange';
+  const icon = isCritical ? '🔴' : '🟡';
+  const headerTitle = msg.title?.trim() || 'AI-Relay 配额告警';
+
+  const fields = [
+    { is_short: true, text: { tag: 'lark_md', content: `**Provider**\n${a.provider}` } },
+    { is_short: true, text: { tag: 'lark_md', content: `**告警类型**\n${metricLabel}` } },
+    { is_short: true, text: { tag: 'lark_md', content: `**当前值**\n${a.currentValue.toLocaleString()}` } },
+    { is_short: true, text: { tag: 'lark_md', content: `**阈值**\n${a.threshold.toLocaleString()}` } },
+    ...(a.metric === 'requests' || a.metric === 'tokens'
+      ? [{ is_short: true, text: { tag: 'lark_md', content: `**超限幅度**\n+${a.exceededBy.toFixed(1)}%` } }]
+      : []),
+    { is_short: true, text: { tag: 'lark_md', content: `**日期**\n${a.date}` } },
+  ];
+
+  const elements: unknown[] = [
+    {
+      tag: 'div',
+      fields,
+    },
+  ];
+
+  if (a.detail) {
+    elements.push(
+      { tag: 'hr' },
+      {
+        tag: 'div',
+        text: { tag: 'lark_md', content: `**详情**\n${a.detail}` },
+      }
+    );
+  }
 
   return {
     msg_type: 'interactive',
     card: {
       header: {
-        title: { tag: 'plain_text', content: `${icon} AI-Relay 配额告警` },
+        title: { tag: 'plain_text', content: `${icon} ${headerTitle}` },
         template: color,
       },
-      elements: [
-        {
-          tag: 'div',
-          fields: [
-            { is_short: true, text: { tag: 'lark_md', content: `**Provider**\n${a.provider}` } },
-            { is_short: true, text: { tag: 'lark_md', content: `**指标**\n${metricLabel}` } },
-            { is_short: true, text: { tag: 'lark_md', content: `**当前值**\n${a.currentValue.toLocaleString()}` } },
-            { is_short: true, text: { tag: 'lark_md', content: `**阈值**\n${a.threshold.toLocaleString()}` } },
-            { is_short: true, text: { tag: 'lark_md', content: `**超限幅度**\n+${a.exceededBy.toFixed(1)}%` } },
-            { is_short: true, text: { tag: 'lark_md', content: `**日期**\n${a.date}` } },
-          ],
-        },
-      ],
+      elements,
     },
   };
 }

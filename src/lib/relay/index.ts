@@ -13,9 +13,25 @@ export { transformToAnthropic, buildHeaders } from './transform';
 export {
   checkRateLimit,
   record429,
+  record5xx,
   recordSuccess,
+  releaseHalfOpenProbe,
   getRateLimiterStats,
   getBackoffDelay,
 } from './rate-limiter';
 export { getConcurrencyStats, getDefaultMaxConcurrent, getDefaultMaxQueue } from './concurrency';
-export { validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader, getDefaultMaxRequestBytes } from './validation';
+export {
+  validateBase64ImageSizes,
+  validateRequestSize,
+  validateContentLengthHeader,
+  readRequestTextWithLimit,
+  getUtf8ByteLength,
+  getDefaultMaxRequestBytes,
+  getSoftMaxRequestBytes,
+  getEffectiveMaxRequestBytes,
+  getHardMaxRequestBytes,
+  getDefaultMaxInlineImageBytes,
+  getMaxInlineImageBytes,
+  MAX_REQUEST_BYTES_HARD_CAP,
+  VERCEL_PLATFORM_MAX_REQUEST_BYTES,
+} from './validation';

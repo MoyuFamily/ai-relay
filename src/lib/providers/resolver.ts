@@ -586,17 +586,32 @@ export async function resolveProvider(model: string): Promise<ProviderConfig | n
 /**
  * Get the upstream URL for a provider's chat completions endpoint.
  */
+function lookupModelMapping(
+  modelMapping: Record<string, string> | undefined,
+  candidate: string
+): string | undefined {
+  if (!modelMapping) return undefined;
+  const direct = modelMapping[candidate];
+  if (direct) return direct;
+  const lowerCandidate = candidate.toLowerCase();
+  const lowerDirect = modelMapping[lowerCandidate];
+  if (lowerDirect) return lowerDirect;
+  for (const [key, value] of Object.entries(modelMapping)) {
+    if (key.toLowerCase() === lowerCandidate && value) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Resolve the upstream model ID for a provider.
  * If the provider has a modelMapping, the user-facing model name is
  * translated to the real upstream model ID. Otherwise, returns as-is.
  */
 export function resolveUpstreamModel(model: string, provider: ProviderConfig): string {
-  if (provider.modelMapping) {
-    const mapped = provider.modelMapping[model] || provider.modelMapping[model.toLowerCase()];
-    if (mapped) return mapped;
-  }
-  return model;
+  const mapped = lookupModelMapping(provider.modelMapping, model);
+  return mapped || model;
 }
 
 /**
@@ -734,24 +749,63 @@ export function getUpstreamGeminiUrl(
 
 /**
  * Resolves a model ID suitable for the fallback provider based on the original model ID.
- * Maps reasoning models to reasoning models, cheap models to cheap models, and standard models to standard models.
+ * Priority:
+ *   1. Target provider's explicit `modelMapping` (prevents falling back to `models[0]`
+ *      such as a text-only model when `modelPrefixes` does not match).
+ *   2. Exact match in target provider's declared `models`.
+ *   3. Prefix match against target provider's `modelPrefixes`.
+ *   4. Built-in provider family mapping, or target provider's `models[0]` / original model.
  */
 export async function resolveFallbackModel(originalModel: string, targetProviderName: string): Promise<string> {
-  const lowerModel = originalModel.toLowerCase();
   const allProviders = await getAllProviders();
   const targetProvider = allProviders[targetProviderName];
+  const resolvedAlias = await resolveModelAlias(originalModel);
+  const candidates =
+    resolvedAlias.toLowerCase() !== originalModel.toLowerCase()
+      ? [originalModel, resolvedAlias]
+      : [originalModel];
 
-  // 1. If the original model already starts with one of the target provider's prefixes,
-  // we can use the original model directly.
   if (targetProvider) {
-    for (const prefix of targetProvider.modelPrefixes) {
-      if (lowerModel.startsWith(prefix)) {
-        return originalModel;
+    // 1. Prioritize explicit modelMapping on the target provider.
+    if (targetProvider.modelMapping) {
+      for (const candidate of candidates) {
+        const mapped = lookupModelMapping(targetProvider.modelMapping, candidate);
+        if (mapped) {
+          return mapped;
+        }
+      }
+    }
+
+    // 2. Check exact model declaration in target provider's `models`.
+    if (targetProvider.models && targetProvider.models.length > 0) {
+      for (const candidate of candidates) {
+        const lowerCandidate = candidate.toLowerCase();
+        const exact = targetProvider.models.find((m) => m.id && m.id.toLowerCase() === lowerCandidate);
+        if (exact) {
+          return exact.id;
+        }
+      }
+    }
+
+    // 3. If the model matches one of the target provider's prefixes, keep it directly.
+    for (const candidate of candidates) {
+      const lowerCandidate = candidate.toLowerCase();
+      for (const prefix of targetProvider.modelPrefixes) {
+        const lowerPrefix = prefix.toLowerCase();
+        if (!lowerPrefix) continue;
+        if (isWildcardPrefix(lowerPrefix)) {
+          if (lowerCandidate.startsWith(lowerPrefix)) {
+            return candidate;
+          }
+        } else if (lowerCandidate === lowerPrefix) {
+          return candidate;
+        }
       }
     }
   }
 
-  // 2. Otherwise, map based on the target provider
+  // 4. Otherwise, map based on the target provider
+  const lowerModel = resolvedAlias.toLowerCase();
   switch (targetProviderName) {
     case 'deepseek':
       if (

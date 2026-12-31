@@ -8,7 +8,11 @@ import { requireAdminAuth } from '@/lib/admin/auth';
 import { getRuntimeSettings, saveRuntimeSettings } from '@/lib/admin/runtime-settings';
 import { getDefaultUpstreamTimeoutMs } from '@/lib/relay/relay';
 import { getDefaultMaxConcurrent, getDefaultMaxQueue } from '@/lib/relay/concurrency';
-import { getDefaultMaxRequestBytes } from '@/lib/relay/validation';
+import {
+  getDefaultMaxInlineImageBytes,
+  getDefaultMaxRequestBytes,
+  MAX_REQUEST_BYTES_HARD_CAP,
+} from '@/lib/relay/validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,6 +28,7 @@ function getEnvDefaults() {
   const rawConcurrent = parseInt(process.env.RELAY_MAX_CONCURRENT || '', 10);
   const rawQueue = parseInt(process.env.RELAY_MAX_QUEUE || '', 10);
   const rawMaxBytes = Number(process.env.RELAY_MAX_REQUEST_BYTES);
+  const rawMaxInlineImageBytes = Number(process.env.RELAY_MAX_INLINE_IMAGE_BYTES);
   const rawLogEntries = parseInt(process.env.REQUEST_LOGS_MAX_ENTRIES || '', 10);
   const rawStreamBytes = Number(process.env.RELAY_STREAM_BYTES_PER_TOKEN);
   const rawKeyPoolTtl = parseInt(process.env.RELAY_KEY_POOL_VERSION_CHECK_TTL_MS || '', 10);
@@ -47,8 +52,19 @@ function getEnvDefaults() {
       process.env.RELAY_MAX_REQUEST_BYTES.trim() !== '' &&
       Number.isFinite(rawMaxBytes) &&
       rawMaxBytes >= 0
-        ? Math.floor(rawMaxBytes)
+        ? rawMaxBytes === 0
+          ? 0
+          : Math.min(MAX_REQUEST_BYTES_HARD_CAP, Math.max(1_024, Math.floor(rawMaxBytes)))
         : getDefaultMaxRequestBytes(),
+    maxInlineImageBytes:
+      process.env.RELAY_MAX_INLINE_IMAGE_BYTES !== undefined &&
+      process.env.RELAY_MAX_INLINE_IMAGE_BYTES.trim() !== '' &&
+      Number.isFinite(rawMaxInlineImageBytes) &&
+      rawMaxInlineImageBytes >= 0
+        ? rawMaxInlineImageBytes === 0
+          ? 0
+          : Math.min(50 * 1024 * 1024, Math.max(1_024, Math.floor(rawMaxInlineImageBytes)))
+        : getDefaultMaxInlineImageBytes(),
     enableRequestLogs: process.env.ENABLE_REQUEST_LOGS === 'true',
     requestLogsMaxEntries: Number.isFinite(rawLogEntries) && rawLogEntries >= 1 ? rawLogEntries : 100,
     allowLocalKeySync: process.env.ALLOW_LOCAL_KEY_SYNC !== 'false',
