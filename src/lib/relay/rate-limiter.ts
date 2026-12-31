@@ -75,8 +75,15 @@ interface CircuitBreakerState {
   openedAt: number;
   probeInFlight: boolean;
   probeStartedAt: number;
+  probeGeneration: number;
+  probeToken?: number;
   lastFailureStatus?: number;
   lastFailureReason?: string;
+}
+
+export interface CircuitAllowResult {
+  allowed: boolean;
+  probeToken?: number;
 }
 
 export interface CircuitFailureResult {
@@ -86,6 +93,7 @@ export interface CircuitFailureResult {
   threshold: number;
   cooldownMs: number;
   lastFailureStatus?: number;
+  ignoredStaleProbe?: boolean;
 }
 
 interface SharedRateLimiterState {
@@ -115,98 +123,140 @@ function getCircuit(provider: string): CircuitBreakerState {
       openedAt: 0,
       probeInFlight: false,
       probeStartedAt: 0,
+      probeGeneration: 0,
     };
     circuits.set(provider, circuit);
   }
   return circuit;
 }
 
+function issueProbeLease(circuit: CircuitBreakerState, now: number): number {
+  circuit.probeGeneration += 1;
+  circuit.probeInFlight = true;
+  circuit.probeStartedAt = now;
+  circuit.probeToken = circuit.probeGeneration;
+  return circuit.probeToken;
+}
+
+function clearProbeLease(circuit: CircuitBreakerState): void {
+  circuit.probeInFlight = false;
+  circuit.probeStartedAt = 0;
+  circuit.probeToken = undefined;
+}
+
+function isStaleOrUnauthorizedProbe(circuit: CircuitBreakerState, probeToken?: number): boolean {
+  if (probeToken !== undefined) {
+    return (
+      circuit.state !== 'half-open' ||
+      !circuit.probeInFlight ||
+      circuit.probeToken !== probeToken
+    );
+  }
+  // Untokened callers cannot settle an active half-open probe owned by a lease token.
+  return circuit.state === 'half-open' && circuit.probeInFlight && circuit.probeToken !== undefined;
+}
+
 /**
- * Check if the circuit allows a request through.
- * - `closed`: always allowed.
- * - `open`: denied until `CIRCUIT_BREAKER_RESET_MS` elapses; once elapsed, transitions
- *   to `half-open` and grants a single in-flight probe lease (`probeInFlight = true`).
- * - `half-open`: allows at most ONE concurrent probe at a time. Additional concurrent
- *   callers receive `false` (routing immediately to fallback) unless the active probe
- *   lease exceeds `probeTimeoutMs`, in which case the expired lease is reclaimed.
+ * Check if the circuit allows a request through and issue a unique monotonic
+ * lease token whenever a `half-open` probe slot is acquired or reclaimed.
  */
 export function circuitAllows(
   provider: string,
   probeTimeoutMs: number = CIRCUIT_BREAKER_PROBE_TIMEOUT_MS
-): boolean {
+): CircuitAllowResult {
   const circuit = getCircuit(provider);
   const now = Date.now();
 
-  if (circuit.state === 'closed') return true;
+  if (circuit.state === 'closed') return { allowed: true };
 
   if (circuit.state === 'open') {
-    // Check if cooldown period has elapsed → transition to half-open with single probe lease
     if (now - circuit.openedAt >= CIRCUIT_BREAKER_RESET_MS) {
       circuit.state = 'half-open';
-      circuit.probeInFlight = true;
-      circuit.probeStartedAt = now;
-      return true;
+      const probeToken = issueProbeLease(circuit, now);
+      return { allowed: true, probeToken };
     }
-    return false;
+    return { allowed: false };
   }
 
-  // half-open: enforce single concurrent probe with lease expiry guard
   if (circuit.probeInFlight) {
     if (now - circuit.probeStartedAt >= probeTimeoutMs) {
-      circuit.probeStartedAt = now;
-      return true; // Reclaim timed-out probe lease
+      const probeToken = issueProbeLease(circuit, now);
+      return { allowed: true, probeToken };
     }
-    return false;
+    return { allowed: false };
   }
 
-  circuit.probeInFlight = true;
-  circuit.probeStartedAt = now;
+  const probeToken = issueProbeLease(circuit, now);
+  return { allowed: true, probeToken };
+}
+
+/**
+ * Release an active half-open probe lease only when `probeToken` matches the
+ * currently active lease token (prevents stale timed-out probes from releasing
+ * a newer probe's lease).
+ */
+export function releaseHalfOpenProbe(provider: string, probeToken?: number): boolean {
+  if (probeToken === undefined) return false;
+  const circuit = circuits.get(provider);
+  if (
+    !circuit ||
+    circuit.state !== 'half-open' ||
+    !circuit.probeInFlight ||
+    circuit.probeToken !== probeToken
+  ) {
+    return false;
+  }
+  clearProbeLease(circuit);
   return true;
 }
 
 /**
- * Release an active half-open probe lease without marking the provider healthy or
- * tripping the circuit (used when a probe aborts, hits a non-circuit 4xx, or fails
- * before reaching upstream).
+ * Record a successful response. Resets the circuit to closed unless the caller
+ * presents a stale half-open probe token or tries to settle an active probe
+ * owned by another caller.
  */
-export function releaseHalfOpenProbe(provider: string): void {
-  const circuit = circuits.get(provider);
-  if (circuit && circuit.state === 'half-open' && circuit.probeInFlight) {
-    circuit.probeInFlight = false;
-    circuit.probeStartedAt = 0;
-  }
-}
-
-/**
- * Record a successful response. Resets the circuit to closed.
- */
-export function circuitRecordSuccess(provider: string): void {
+export function circuitRecordSuccess(provider: string, probeToken?: number): boolean {
   const circuit = getCircuit(provider);
+  if (isStaleOrUnauthorizedProbe(circuit, probeToken)) {
+    return false;
+  }
   circuit.state = 'closed';
   circuit.consecutiveFailures = 0;
-  circuit.probeInFlight = false;
-  circuit.probeStartedAt = 0;
+  clearProbeLease(circuit);
   circuit.lastFailureStatus = undefined;
   circuit.lastFailureReason = undefined;
+  return true;
 }
 
 /**
  * Record an upstream failure (429 rate-limit, 5xx server error, or 504 timeout).
- * Trips the circuit to open when consecutive failures reach the threshold, or
- * immediately re-opens the circuit if a half-open probe fails.
+ * Validates `probeToken` so an expired half-open probe arriving late cannot
+ * clobber a replacement probe's active lease or re-open a newly recovered circuit.
  */
 export function circuitRecordFailure(
   provider: string,
   statusCode?: number,
-  reason?: string
+  reason?: string,
+  probeToken?: number
 ): CircuitFailureResult {
   const circuit = getCircuit(provider);
+  if (isStaleOrUnauthorizedProbe(circuit, probeToken)) {
+    return {
+      state: circuit.state,
+      openedNow: false,
+      consecutiveFailures: circuit.consecutiveFailures,
+      threshold: CIRCUIT_BREAKER_THRESHOLD,
+      cooldownMs: CIRCUIT_BREAKER_RESET_MS,
+      lastFailureStatus: circuit.lastFailureStatus,
+      ignoredStaleProbe: true,
+    };
+  }
+
   const prevState = circuit.state;
   const now = Date.now();
   circuit.consecutiveFailures += 1;
   circuit.lastFailureAt = now;
-  circuit.probeInFlight = false;
-  circuit.probeStartedAt = 0;
+  clearProbeLease(circuit);
   if (statusCode !== undefined) {
     circuit.lastFailureStatus = statusCode;
   }
@@ -234,8 +284,8 @@ export function circuitRecordFailure(
 /**
  * Record a 429 failure. May trip the circuit to open.
  */
-export function circuitRecord429(provider: string): CircuitFailureResult {
-  return circuitRecordFailure(provider, 429, 'HTTP 429');
+export function circuitRecord429(provider: string, probeToken?: number): CircuitFailureResult {
+  return circuitRecordFailure(provider, 429, 'HTTP 429', probeToken);
 }
 
 /**
@@ -244,9 +294,10 @@ export function circuitRecord429(provider: string): CircuitFailureResult {
 export function circuitRecord5xx(
   provider: string,
   statusCode = 500,
-  reason?: string
+  reason?: string,
+  probeToken?: number
 ): CircuitFailureResult {
-  return circuitRecordFailure(provider, statusCode, reason ?? `HTTP ${statusCode}`);
+  return circuitRecordFailure(provider, statusCode, reason ?? `HTTP ${statusCode}`, probeToken);
 }
 
 /**
@@ -349,6 +400,7 @@ export interface RateLimitDecision {
   circuitOpen?: boolean;
   halfOpenBusy?: boolean;
   acquiredHalfOpenProbe?: boolean;
+  halfOpenProbeToken?: number;
   lastFailureStatus?: number;
   reason?: string;
   retryAfterMs?: number;
@@ -367,7 +419,8 @@ export function checkRateLimit(
   const probeTimeoutMs = options?.probeTimeoutMs ?? CIRCUIT_BREAKER_PROBE_TIMEOUT_MS;
 
   // Layer 1: Circuit breaker
-  if (!circuitAllows(provider, probeTimeoutMs)) {
+  const allowResult = circuitAllows(provider, probeTimeoutMs);
+  if (!allowResult.allowed) {
     const status = getCircuitStatus(provider, probeTimeoutMs);
     const lastLabel = status.lastFailureStatus ? `, last HTTP ${status.lastFailureStatus}` : '';
     if (status.state === 'half-open') {
@@ -389,13 +442,13 @@ export function checkRateLimit(
     };
   }
 
-  const circuit = getCircuit(provider);
-  const acquiredHalfOpenProbe = circuit.state === 'half-open' && circuit.probeInFlight;
+  const probeToken = allowResult.probeToken;
+  const acquiredHalfOpenProbe = probeToken !== undefined;
 
   // Layer 2: Token bucket
   if (!tokenBucketConsume(provider)) {
     if (acquiredHalfOpenProbe) {
-      releaseHalfOpenProbe(provider);
+      releaseHalfOpenProbe(provider, probeToken);
     }
     return {
       allowed: false,
@@ -406,7 +459,9 @@ export function checkRateLimit(
 
   return {
     allowed: true,
-    ...(acquiredHalfOpenProbe ? { acquiredHalfOpenProbe: true } : {}),
+    ...(acquiredHalfOpenProbe
+      ? { acquiredHalfOpenProbe: true, halfOpenProbeToken: probeToken }
+      : {}),
   };
 }
 
@@ -414,24 +469,29 @@ export function checkRateLimit(
  * Record a 429 response from the upstream provider.
  * Updates circuit breaker state.
  */
-export function record429(provider: string): CircuitFailureResult {
-  return circuitRecord429(provider);
+export function record429(provider: string, probeToken?: number): CircuitFailureResult {
+  return circuitRecord429(provider, probeToken);
 }
 
 /**
  * Record a 5xx or timeout failure from the upstream provider.
  * Updates circuit breaker state.
  */
-export function record5xx(provider: string, statusCode = 500, reason?: string): CircuitFailureResult {
-  return circuitRecord5xx(provider, statusCode, reason);
+export function record5xx(
+  provider: string,
+  statusCode = 500,
+  reason?: string,
+  probeToken?: number
+): CircuitFailureResult {
+  return circuitRecord5xx(provider, statusCode, reason, probeToken);
 }
 
 /**
  * Record a successful response from the upstream provider.
  * Resets circuit breaker.
  */
-export function recordSuccess(provider: string): void {
-  circuitRecordSuccess(provider);
+export function recordSuccess(provider: string, probeToken?: number): boolean {
+  return circuitRecordSuccess(provider, probeToken);
 }
 
 export function __resetRateLimiterForTests(): void {

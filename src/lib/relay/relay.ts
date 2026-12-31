@@ -689,15 +689,15 @@ export async function relayRequest(
           passthroughHeaders,
           clientSignal,
           true,
-          Boolean(rateLimitCheck.acquiredHalfOpenProbe)
+          rateLimitCheck.halfOpenProbeToken
         )
       );
       if (primaryResult.result) {
         return primaryResult.result;
       }
     } else {
-      if (rateLimitCheck.acquiredHalfOpenProbe) {
-        releaseHalfOpenProbe(effectiveProvider.name);
+      if (rateLimitCheck.halfOpenProbeToken !== undefined) {
+        releaseHalfOpenProbe(effectiveProvider.name, rateLimitCheck.halfOpenProbeToken);
       }
       primaryResult = {
         result: null,
@@ -844,17 +844,17 @@ async function tryProviderWithRetries(
   passthroughHeaders?: Record<string, string>,
   clientSignal?: AbortSignal,
   skipFirstRateLimit = false,
-  initialHalfOpenProbe = false
+  initialHalfOpenProbeToken?: number
 ): Promise<ProviderAttemptResult> {
   let currentKey = initialKey;
   let lastError: Error | null = null;
   let errorCategory: RelayErrorCategory = 'relay_unavailable';
-  let holdingHalfOpenProbe = skipFirstRateLimit && initialHalfOpenProbe;
+  let activeProbeToken: number | undefined = skipFirstRateLimit ? initialHalfOpenProbeToken : undefined;
 
   const releaseProbeIfHeld = () => {
-    if (holdingHalfOpenProbe) {
-      releaseHalfOpenProbe(provider.name);
-      holdingHalfOpenProbe = false;
+    if (activeProbeToken !== undefined) {
+      releaseHalfOpenProbe(provider.name, activeProbeToken);
+      activeProbeToken = undefined;
     }
   };
 
@@ -968,7 +968,7 @@ async function tryProviderWithRetries(
         if (retryCheck.circuitOpen) break;
         continue;
       }
-      holdingHalfOpenProbe = Boolean(retryCheck.acquiredHalfOpenProbe);
+      activeProbeToken = retryCheck.halfOpenProbeToken;
     }
 
     // Select an API key if needed
@@ -1015,8 +1015,8 @@ async function tryProviderWithRetries(
           if (smartRoutingConfigured) recordProviderResult(provider.name, false, latencyMs, 402);
           lastError = new Error(reason);
         } else {
-          const cbOutcome = record429(provider.name);
-          holdingHalfOpenProbe = false;
+          const cbOutcome = record429(provider.name, activeProbeToken);
+          activeProbeToken = undefined;
           notifyCircuitOpened(provider.name, cbOutcome, 'Rate limited by upstream (HTTP 429)');
           markCooldown(currentKey, { is429: true, retryAfterHeader });
           recordError(provider.name, currentKey.hash, 429, 'Rate limited by upstream');
@@ -1097,8 +1097,8 @@ async function tryProviderWithRetries(
         await cancelResponseBody(upstreamResponse);
         abortUpstream();
         const reason = `Upstream server error (HTTP ${upstreamResponse.status})`;
-        const cbOutcome = record5xx(provider.name, upstreamResponse.status, reason);
-        holdingHalfOpenProbe = false;
+        const cbOutcome = record5xx(provider.name, upstreamResponse.status, reason, activeProbeToken);
+        activeProbeToken = undefined;
         notifyCircuitOpened(provider.name, cbOutcome, reason);
         markCooldown(currentKey);
         recordError(provider.name, currentKey.hash, upstreamResponse.status, 'Upstream server error');
@@ -1120,8 +1120,8 @@ async function tryProviderWithRetries(
       // without clearing consecutive 429/5xx failure counts or closing a half-open circuit.
       if (upstreamResponse.ok) {
         recordKeySuccess(currentKey);
-        recordSuccess(provider.name);
-        holdingHalfOpenProbe = false;
+        recordSuccess(provider.name, activeProbeToken);
+        activeProbeToken = undefined;
 
         if (smartRoutingConfigured) {
           recordProviderResult(provider.name, true, latencyMs, upstreamResponse.status);
@@ -1153,8 +1153,8 @@ async function tryProviderWithRetries(
       if (smartRoutingConfigured) recordProviderResult(provider.name, false, Date.now() - startTime);
       if (error instanceof UpstreamTimeoutError) {
         const timeoutReason = `Upstream timeout after ${error.timeoutMs}ms`;
-        const cbOutcome = record5xx(provider.name, 504, timeoutReason);
-        holdingHalfOpenProbe = false;
+        const cbOutcome = record5xx(provider.name, 504, timeoutReason, activeProbeToken);
+        activeProbeToken = undefined;
         notifyCircuitOpened(provider.name, cbOutcome, timeoutReason);
         if (currentKey) {
           markCooldown(currentKey);

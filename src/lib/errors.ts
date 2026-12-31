@@ -44,6 +44,95 @@ export function classifyUpstreamHttpStatus(status: number): RelayErrorCategory {
   return 'relay_unavailable';
 }
 
+export interface NormalizedUpstreamError {
+  body: string;
+  category: RelayErrorCategory;
+  contentType: 'application/json';
+}
+
+function defaultErrorTypeForStatus(status: number): ErrorType {
+  if (status === 401 || status === 403) return 'authentication_error';
+  if (status === 404) return 'not_found_error';
+  if (status === 429) return 'rate_limit_error';
+  if (status >= 400 && status < 500) return 'invalid_request_error';
+  if (status >= 500) return 'upstream_error';
+  return 'server_error';
+}
+
+/**
+ * Normalize an upstream non-2xx error body so `X-Relay-Error-Category` and JSON
+ * `error.category` always carry the identical final `RelayErrorCategory`.
+ */
+export function normalizeUpstreamErrorResponse(
+  status: number,
+  rawBody: string,
+  options?: { format?: 'openai' | 'anthropic'; category?: RelayErrorCategory }
+): NormalizedUpstreamError {
+  const category = options?.category ?? classifyUpstreamHttpStatus(status);
+  const format = options?.format ?? 'openai';
+
+  try {
+    const parsed = JSON.parse(rawBody);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      parsed.error &&
+      typeof parsed.error === 'object' &&
+      !Array.isArray(parsed.error)
+    ) {
+      return {
+        body: JSON.stringify({
+          ...parsed,
+          error: {
+            ...parsed.error,
+            category,
+          },
+        }),
+        category,
+        contentType: 'application/json',
+      };
+    }
+
+    const extractedMessage =
+      (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? typeof parsed.error === 'string'
+          ? parsed.error
+          : typeof parsed.message === 'string'
+            ? parsed.message
+            : typeof parsed.detail === 'string'
+              ? parsed.detail
+              : null
+        : null) || rawBody.trim().slice(0, 500) || `Upstream error (HTTP ${status})`;
+
+    const errType = defaultErrorTypeForStatus(status);
+    const wrapped =
+      format === 'anthropic'
+        ? { error: { type: errType, message: extractedMessage, category } }
+        : { error: { message: extractedMessage, type: errType, code: status, category } };
+
+    return {
+      body: JSON.stringify(wrapped),
+      category,
+      contentType: 'application/json',
+    };
+  } catch {
+    const trimmed = rawBody.trim();
+    const message = trimmed ? trimmed.slice(0, 500) : `Upstream error (HTTP ${status})`;
+    const errType = defaultErrorTypeForStatus(status);
+    const wrapped =
+      format === 'anthropic'
+        ? { error: { type: errType, message, category } }
+        : { error: { message, type: errType, code: status, category } };
+
+    return {
+      body: JSON.stringify(wrapped),
+      category,
+      contentType: 'application/json',
+    };
+  }
+}
+
 /**
  * Standardized relay error.
  * toResponse() returns an OpenAI-compatible JSON error body and sets

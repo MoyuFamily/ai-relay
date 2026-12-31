@@ -101,6 +101,21 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
 
   const isZh = lang === 'zh';
 
+  const effectiveMaxRequestBytes =
+    maxRequestBytes.trim() !== '' && Number.isFinite(Number(maxRequestBytes.trim()))
+      ? Number(maxRequestBytes.trim())
+      : (defaults?.maxRequestBytes ?? 10 * 1024 * 1024);
+  const effectiveMaxInlineImageBytes =
+    maxInlineImageBytes.trim() !== '' && Number.isFinite(Number(maxInlineImageBytes.trim()))
+      ? Number(maxInlineImageBytes.trim())
+      : (defaults?.maxInlineImageBytes ?? 1024 * 1024);
+  const estimatedEncodedImageBytes =
+    effectiveMaxInlineImageBytes > 0 ? Math.ceil((effectiveMaxInlineImageBytes * 4) / 3) : 0;
+  const imageExceedsRequestCap =
+    effectiveMaxInlineImageBytes > 0 &&
+    effectiveMaxRequestBytes > 0 &&
+    estimatedEncodedImageBytes > effectiveMaxRequestBytes;
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     try {
@@ -500,9 +515,16 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
               />
               <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '0.25rem', lineHeight: 1.35 }}>
                 {isZh
-                  ? '按解码后原图大小校验（仅 Node/VPS/Vercel 生效；Cloudflare Workers 为控 CPU 仅校验总请求体上限）。'
-                  : 'Validated on decoded image size (Node/VPS/Vercel only; Cloudflare Workers skips per-image scan and enforces total maxRequestBytes).'}
+                  ? '默认 1MiB（保护 Vercel ~4.5MiB 与通用实例）；VPS 高清视觉（如 Teacher 3.6MB 原图）请显式配 5242880（5MiB）并保持总请求体 ≥ 10MiB。Cloudflare Workers 跳过逐图扫描仅校总上限。'
+                  : 'Default 1MiB protects Vercel (~4.5MiB ceiling) & general relays. For HD vision on VPS/Node (e.g. 3.6MB images), set 5242880 (5MiB) with maxRequestBytes >= 10MiB. Cloudflare Workers skips per-image scan.'}
               </div>
+              {imageExceedsRequestCap && (
+                <div style={{ fontSize: '0.74rem', color: '#fbbf24', marginTop: '0.3rem', lineHeight: 1.35 }}>
+                  {isZh
+                    ? `⚠️ 当前单图解码上限 (${(effectiveMaxInlineImageBytes / (1024 * 1024)).toFixed(2)}MiB) 经 base64 编码约 ${(estimatedEncodedImageBytes / (1024 * 1024)).toFixed(2)}MiB，已超过总请求体上限 (${(effectiveMaxRequestBytes / (1024 * 1024)).toFixed(2)}MiB)，大图会被总上限提前拦截。`
+                    : `⚠️ Encoded image (~${(estimatedEncodedImageBytes / (1024 * 1024)).toFixed(2)}MiB) exceeds maxRequestBytes (${(effectiveMaxRequestBytes / (1024 * 1024)).toFixed(2)}MiB); raise maxRequestBytes accordingly.`}
+                </div>
+              )}
             </div>
 
             <div>

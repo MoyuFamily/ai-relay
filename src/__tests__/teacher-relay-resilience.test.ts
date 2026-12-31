@@ -52,7 +52,7 @@ import {
   recordFailoverSaved,
 } from '@/lib/relay/failover-stats';
 import { relayRequest } from '@/lib/relay/relay';
-import { RELAY_ERROR_CATEGORY_HEADER } from '@/lib/errors';
+import { RELAY_ERROR_CATEGORY_HEADER, normalizeUpstreamErrorResponse } from '@/lib/errors';
 import { middleware } from '@/middleware';
 import {
   __resetAlertDedupForTests,
@@ -497,7 +497,7 @@ describe('Phase 0 Teacher relay resilience', () => {
         const res = record5xx('cpa_openai', 502);
         expect(res.openedNow).toBe(false);
         expect(res.state).toBe('closed');
-        expect(circuitAllows('cpa_openai')).toBe(true);
+        expect(circuitAllows('cpa_openai')).toEqual({ allowed: true });
       }
 
       // 5th consecutive failure opens the circuit
@@ -514,20 +514,24 @@ describe('Phase 0 Teacher relay resilience', () => {
       // Additional failures while already open do NOT re-emit openedNow
       expect(record429('cpa_openai').openedNow).toBe(false);
 
-      // After cooldown, circuit transitions to half-open
+      // After cooldown, circuit transitions to half-open and returns a unique lease token
       vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
-      expect(circuitAllows('cpa_openai')).toBe(true);
+      const probe1 = circuitAllows('cpa_openai');
+      expect(probe1.allowed).toBe(true);
+      expect(probe1.probeToken).toBeTypeOf('number');
       expect(getCircuitStatus('cpa_openai').state).toBe('half-open');
 
-      // Failed probe in half-open immediately re-opens circuit
-      const reTripped = record5xx('cpa_openai', 504);
+      // Failed probe with matching token immediately re-opens circuit
+      const reTripped = record5xx('cpa_openai', 504, undefined, probe1.probeToken);
       expect(reTripped.openedNow).toBe(true);
       expect(reTripped.state).toBe('open');
 
-      // After another cooldown, a successful probe resets to closed
+      // After another cooldown, a successful probe with matching token resets to closed
       vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
-      expect(circuitAllows('cpa_openai')).toBe(true);
-      recordSuccess('cpa_openai');
+      const probe2 = circuitAllows('cpa_openai');
+      expect(probe2.allowed).toBe(true);
+      expect(probe2.probeToken).toBeGreaterThan(probe1.probeToken!);
+      expect(recordSuccess('cpa_openai', probe2.probeToken)).toBe(true);
       expect(getCircuitStatus('cpa_openai')).toMatchObject({
         state: 'closed',
         consecutiveFailures: 0,
@@ -820,6 +824,99 @@ describe('Phase 0 Teacher relay resilience', () => {
       // openai called ONLY ONCE (at primary), never repeated at hop 4
       expect(calls.filter((c) => c.url.includes('api.openai.com'))).toHaveLength(1);
     });
+
+    it('P2: deduplicates equivalent models after alias + modelMapping without breaking openai -> hub -> evomap -> openai:gpt-5.6-luna', async () => {
+      vi.spyOn(rateLimiter, 'backoffSleep').mockResolvedValue(0);
+
+      await saveModelAliasConfig({
+        aliases: { 'teacher-vision': 'gpt-6-luna' },
+        hidden: [],
+      });
+      await saveCustomProvider({
+        name: 'hub_linux_do',
+        displayName: 'Hub LinuxDo',
+        baseUrl: 'https://hub-map.example.com/v1',
+        modelPrefixes: ['hub-'],
+        headerFormat: 'openai',
+        envKeyField: 'HUB_LINUX_DO_KEYS',
+        // hub_linux_do maps gpt-6-luna -> gpt-5.6-luna (same model name as hop 4, different provider!)
+        modelMapping: { 'gpt-6-luna': 'gpt-5.6-luna' },
+        models: [{ id: 'gpt-5.6-luna', displayName: 'Hub GPT-5.6 Luna', contextWindow: 400000, supportsVision: true }],
+        isCustom: true,
+      });
+      await saveCustomProvider({
+        name: 'evomap_ai',
+        displayName: 'EvoMap AI',
+        baseUrl: 'https://evomap-map.example.com/v1',
+        modelPrefixes: ['evomap-'],
+        headerFormat: 'openai',
+        envKeyField: 'EVOMAP_AI_KEYS',
+        modelMapping: { 'gpt-6-luna': 'evomap-gpt-6-luna' },
+        models: [{ id: 'evomap-gpt-6-luna', displayName: 'EvoMap GPT-6 Luna', contextWindow: 1000000, supportsVision: true }],
+        isCustom: true,
+      });
+
+      await setManagedKeys('openai', ['sk-openai-map']);
+      await setManagedKeys('hub_linux_do', ['sk-hub-map']);
+      await setManagedKeys('evomap_ai', ['sk-evomap-map']);
+      // Intentionally include duplicate post-mapping target `evomap_ai` + `evomap_ai:evomap-gpt-6-luna`
+      await setFallbackChain('openai', [
+        'hub_linux_do',
+        'evomap_ai',
+        'evomap_ai:evomap-gpt-6-luna',
+        'openai:gpt-5.6-luna',
+      ]);
+
+      const calls: Array<{ url: string; model: string }> = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const parsed = JSON.parse(String(init?.body));
+        calls.push({ url, model: parsed.model });
+        if (url.includes('api.openai.com') && parsed.model === 'gpt-5.6-luna') {
+          return new Response(
+            JSON.stringify({
+              id: 'chatcmpl-hop4-ok',
+              object: 'chat.completion',
+              model: 'gpt-5.6-luna',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('{"error":"503"}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+      });
+
+      const res = await relayRequest({
+        model: 'teacher-vision',
+        messages: [{ role: 'user', content: 'vision request via alias' }],
+      });
+      expect(res.provider.name).toBe('openai');
+      // evomap_ai tried ONCE (duplicate evomap_ai:evomap-gpt-6-luna deduplicated after modelMapping),
+      // and hop 4 openai:gpt-5.6-luna still ran despite hub_linux_do mapping to gpt-5.6-luna!
+      expect(calls).toEqual([
+        { url: 'https://api.openai.com/v1/chat/completions', model: 'gpt-6-luna' },
+        { url: 'https://hub-map.example.com/v1/chat/completions', model: 'gpt-5.6-luna' },
+        { url: 'https://evomap-map.example.com/v1/chat/completions', model: 'evomap-gpt-6-luna' },
+        { url: 'https://api.openai.com/v1/chat/completions', model: 'gpt-5.6-luna' },
+      ]);
+
+      // When primary openai ITSELF maps `gpt-6-luna -> gpt-5.6-luna`, trailing `openai:gpt-5.6-luna` MUST be deduped!
+      calls.length = 0;
+      __resetRateLimiterForTests();
+      await setProviderOverride('openai', { modelMapping: { 'gpt-6-luna': 'gpt-5.6-luna' } });
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const parsed = JSON.parse(String(init?.body));
+        calls.push({ url, model: parsed.model });
+        return new Response('{"error":"502"}', { status: 502, headers: { 'Content-Type': 'application/json' } });
+      });
+
+      await expect(
+        relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'mapped primary dedup' }] })
+      ).rejects.toMatchObject({ status: 502 });
+
+      expect(calls.filter((c) => c.url.includes('api.openai.com'))).toHaveLength(1);
+    });
   });
 
   describe('P1-2: Half-open single concurrent probe lease', () => {
@@ -833,11 +930,12 @@ describe('Phase 0 Teacher relay resilience', () => {
       }
       expect(getCircuitStatus('probe_provider').state).toBe('open');
 
-      // Advance past cooldown -> first caller acquires half-open probe lease
+      // Advance past cooldown -> first caller acquires half-open probe lease with token A
       vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
       const first = checkRateLimit('probe_provider');
       expect(first.allowed).toBe(true);
       expect(first.acquiredHalfOpenProbe).toBe(true);
+      expect(first.halfOpenProbeToken).toBeTypeOf('number');
       expect(getCircuitStatus('probe_provider')).toMatchObject({
         state: 'half-open',
         probeInFlight: true,
@@ -852,36 +950,156 @@ describe('Phase 0 Teacher relay resilience', () => {
       expect(third.allowed).toBe(false);
       expect(third.halfOpenBusy).toBe(true);
 
-      // Probe lease timeout reclaims the slot so circuit never deadlocks
+      // Probe lease timeout (30s) reclaims the slot with a newer token B
       vi.advanceTimersByTime(CIRCUIT_BREAKER_PROBE_TIMEOUT_MS + 1);
       const reclaimed = checkRateLimit('probe_provider');
       expect(reclaimed.allowed).toBe(true);
       expect(reclaimed.acquiredHalfOpenProbe).toBe(true);
+      expect(reclaimed.halfOpenProbeToken).toBeGreaterThan(first.halfOpenProbeToken!);
 
-      // Explicit release frees the slot immediately without closing circuit
-      releaseHalfOpenProbe('probe_provider');
+      // Stale probe A (token A) and untokened callers MUST NOT release or settle B's active lease
+      expect(releaseHalfOpenProbe('probe_provider', first.halfOpenProbeToken)).toBe(false);
+      expect(releaseHalfOpenProbe('probe_provider')).toBe(false);
+      expect(recordSuccess('probe_provider', first.halfOpenProbeToken)).toBe(false);
+      expect(recordSuccess('probe_provider')).toBe(false);
+      expect(record5xx('probe_provider', 502, 'late 502', first.halfOpenProbeToken)).toMatchObject({
+        state: 'half-open',
+        openedNow: false,
+        ignoredStaleProbe: true,
+      });
+      expect(getCircuitStatus('probe_provider')).toMatchObject({
+        state: 'half-open',
+        probeInFlight: true,
+      });
+      expect(checkRateLimit('probe_provider').halfOpenBusy).toBe(true);
+
+      // Explicit release with matching token B frees the slot immediately without closing circuit
+      expect(releaseHalfOpenProbe('probe_provider', reclaimed.halfOpenProbeToken)).toBe(true);
       expect(getCircuitStatus('probe_provider')).toMatchObject({
         state: 'half-open',
         probeInFlight: false,
       });
 
-      // Probe fails -> immediately re-opens circuit
-      expect(checkRateLimit('probe_provider').allowed).toBe(true);
-      const failedProbe = record5xx('probe_provider', 503);
+      // Probe C fails with matching token -> immediately re-opens circuit
+      const probeC = checkRateLimit('probe_provider');
+      expect(probeC.allowed).toBe(true);
+      const failedProbe = record5xx('probe_provider', 503, undefined, probeC.halfOpenProbeToken);
       expect(failedProbe.state).toBe('open');
       expect(failedProbe.openedNow).toBe(true);
       expect(checkRateLimit('probe_provider').allowed).toBe(false);
 
-      // Next cooldown elapses -> probe succeeds -> closes circuit and allows concurrency again
+      // Next cooldown elapses -> probe D succeeds -> closes circuit and allows concurrency again
       vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
-      expect(checkRateLimit('probe_provider').allowed).toBe(true);
-      recordSuccess('probe_provider');
+      const probeD = checkRateLimit('probe_provider');
+      expect(probeD.allowed).toBe(true);
+      expect(recordSuccess('probe_provider', probeD.halfOpenProbeToken)).toBe(true);
       expect(getCircuitStatus('probe_provider')).toMatchObject({
         state: 'closed',
         consecutiveFailures: 0,
       });
+
+      // Even after probe D closes the circuit, stale probe A arriving late cannot corrupt closed state
+      expect(record5xx('probe_provider', 504, 'very late timeout', first.halfOpenProbeToken)).toMatchObject({
+        state: 'closed',
+        consecutiveFailures: 0,
+        openedNow: false,
+        ignoredStaleProbe: true,
+      });
       expect(checkRateLimit('probe_provider').allowed).toBe(true);
       expect(checkRateLimit('probe_provider').allowed).toBe(true);
+    });
+
+    it('protects replacement half-open probe B when timed-out probe A finishes late in relayRequest', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-31T06:45:00Z'));
+
+      await saveCustomProvider({
+        name: 'backup_lease',
+        displayName: 'Backup Lease',
+        baseUrl: 'https://backup-lease.example.com/v1',
+        modelPrefixes: ['gpt-'],
+        headerFormat: 'openai',
+        envKeyField: 'BACKUP_LEASE_KEYS',
+        tier: 2,
+        isCustom: true,
+      });
+      await setProviderOverride('openai', { tier: 1 });
+      await setManagedKeys('openai', ['sk-openai-lease']);
+      await setManagedKeys('backup_lease', ['sk-backup-lease']);
+      await setFallbackChain('openai', ['backup_lease']);
+      // Disable upstream fetch timeout so probe A can stay pending across the 30s probe lease window
+      vi.stubEnv('RELAY_UPSTREAM_TIMEOUT_MS', '0');
+
+      for (let i = 0; i < CIRCUIT_BREAKER_THRESHOLD; i++) {
+        record5xx('openai', 502);
+      }
+      vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
+
+      const primaryResolvers: Array<(res: Response) => void> = [];
+      let backupHits = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        const url = String(input);
+        if (url.includes('api.openai.com')) {
+          return new Promise<Response>((resolve) => {
+            primaryResolvers.push(resolve);
+          });
+        }
+        backupHits += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: `chatcmpl-backup-${backupHits}`,
+              object: 'chat.completion',
+              model: 'gpt-6-luna',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'backup' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      });
+
+      // 1. Probe A acquires token 1 and hangs
+      const probeA = relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'probe-A' }] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(primaryResolvers).toHaveLength(1);
+
+      // 2. After 30s probe timeout, probe B reclaims lease with token 2
+      vi.advanceTimersByTime(CIRCUIT_BREAKER_PROBE_TIMEOUT_MS + 1);
+      const probeB = relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'probe-B' }] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(primaryResolvers).toHaveLength(2);
+
+      // 3. Stale probe A finishes late with 404 (triggers releaseHalfOpenProbe with stale token 1)
+      primaryResolvers[0](
+        new Response(JSON.stringify({ error: { message: 'late 404' } }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      const probeARes = await probeA;
+      expect(probeARes.response.status).toBe(404);
+
+      // 4. Concurrent request C arriving while B is still in flight MUST still hit backup (B's lease intact!)
+      const concurrentC = await relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'req-C' }] });
+      expect(concurrentC.provider.name).toBe('backup_lease');
+      expect(primaryResolvers).toHaveLength(2);
+
+      // 5. Probe B succeeds -> closes circuit, and subsequent request D returns to openai
+      primaryResolvers[1](
+        new Response(
+          JSON.stringify({
+            id: 'chatcmpl-probe-B',
+            object: 'chat.completion',
+            model: 'gpt-6-luna',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'recovered' }, finish_reason: 'stop' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      const probeBRes = await probeB;
+      expect(probeBRes.provider.name).toBe('openai');
+      expect(getCircuitStatus('openai')).toMatchObject({ state: 'closed', consecutiveFailures: 0 });
     });
 
     it('routes concurrent in-flight requests to fallback while a single half-open probe executes in relayRequest', async () => {
@@ -1549,13 +1767,13 @@ describe('Phase 0 Teacher relay resilience', () => {
       expect(quotaErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_quota');
       expect((await quotaErrRes.json()).error.category).toBe('upstream_quota');
 
-      // 3. Upstream 404 model not found passthrough -> 404 + upstream_invalid_request header
+      // 3. Upstream 404 model not found passthrough -> 404 + matching header & JSON error.category
       __resetKeyPoolsForTests();
       __resetRateLimiterForTests();
       await setManagedKeys('openai', ['sk-openai-ok']);
       vi.stubGlobal(
         'fetch',
-        vi.fn(async () => new Response('{"error":{"message":"model_not_found"}}', { status: 404 }))
+        vi.fn(async () => new Response('{"error":{"message":"model_not_found","category":"relay_unavailable"}}', { status: 404 }))
       );
       const notFoundRes = await chatPOST(
         new NextRequest('http://localhost/v1/chat/completions', {
@@ -1566,6 +1784,9 @@ describe('Phase 0 Teacher relay resilience', () => {
       );
       expect(notFoundRes.status).toBe(404);
       expect(notFoundRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+      expect(await notFoundRes.json()).toMatchObject({
+        error: { message: 'model_not_found', category: 'upstream_invalid_request' },
+      });
 
       // 4. Upstream 503 outage -> 502 + relay_unavailable (eligible for Teacher CPA direct escape hatch!)
       __resetKeyPoolsForTests();
@@ -1585,6 +1806,108 @@ describe('Phase 0 Teacher relay resilience', () => {
       expect(outageRes.status).toBe(502);
       expect(outageRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_unavailable');
       expect((await outageRes.json()).error.category).toBe('relay_unavailable');
+    });
+
+    it('P1-2 normalizes upstream non-2xx JSON and non-JSON error bodies across /v1/chat/completions, /v1/responses, and /v1/messages so header === error.category', async () => {
+      vi.stubEnv('RELAY_API_KEY', 'relay-norm-key');
+      vi.stubEnv('OPENAI_KEYS', 'sk-openai-norm');
+      vi.stubEnv('CLAUDE_KEYS', 'sk-claude-norm');
+      vi.stubEnv('RELAY_DAILY_LIMIT', '0');
+      vi.stubEnv('RELAY_MONTHLY_LIMIT', '0');
+
+      const { POST: chatPOST } = await import('@/app/v1/chat/completions/route');
+      const { POST: responsesPOST } = await import('@/app/v1/responses/route');
+      const { POST: messagesPOST } = await import('@/app/v1/messages/route');
+
+      // Direct unit check on non-standard JSON `{ detail: ... }`
+      const detailNorm = normalizeUpstreamErrorResponse(422, JSON.stringify({ detail: 'bad parameter' }));
+      expect(detailNorm.category).toBe('upstream_invalid_request');
+      expect(JSON.parse(detailNorm.body)).toMatchObject({
+        error: { message: 'bad parameter', code: 422, category: 'upstream_invalid_request' },
+      });
+
+      const routes: Array<{
+        name: string;
+        url: string;
+        post: (req: NextRequest) => Promise<Response>;
+        authHeader: Record<string, string>;
+        validBody: Record<string, unknown>;
+      }> = [
+        {
+          name: 'chat',
+          url: 'http://localhost/v1/chat/completions',
+          post: chatPOST,
+          authHeader: { Authorization: 'Bearer relay-norm-key' },
+          validBody: { model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] },
+        },
+        {
+          name: 'responses',
+          url: 'http://localhost/v1/responses',
+          post: responsesPOST,
+          authHeader: { Authorization: 'Bearer relay-norm-key' },
+          validBody: { model: 'gpt-6-luna', input: 'hi' },
+        },
+        {
+          name: 'messages',
+          url: 'http://localhost/v1/messages',
+          post: messagesPOST,
+          authHeader: { 'x-api-key': 'relay-norm-key' },
+          validBody: { model: 'claude-sonnet-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+        },
+      ];
+
+      for (const r of routes) {
+        // Case A: Upstream JSON error object without category (or with spoofed category) -> injects/overwrites error.category
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () =>
+            new Response(
+              JSON.stringify({
+                error: { type: 'invalid_request_error', message: `${r.name} bad arg`, category: 'relay_unavailable' },
+              }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            )
+          )
+        );
+        const jsonErrRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-400json` },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(jsonErrRes.status).toBe(400);
+        expect(jsonErrRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-400json`);
+        expect(jsonErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+        const jsonErrBody = await jsonErrRes.json();
+        expect(jsonErrBody.error.category).toBe(jsonErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER));
+        expect(jsonErrBody.error.message).toBe(`${r.name} bad arg`);
+
+        // Case B: Upstream plain-text / non-JSON 422 -> wrapped into unified JSON envelope with matching header & category
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () =>
+            new Response(`plain text error for ${r.name}`, {
+              status: 422,
+              headers: { 'Content-Type': 'text/plain' },
+            })
+          )
+        );
+        const textErrRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-422text` },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(textErrRes.status).toBe(422);
+        expect(textErrRes.headers.get('Content-Type')).toBe('application/json');
+        expect(textErrRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-422text`);
+        expect(textErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+        const textErrBody = await textErrRes.json();
+        expect(textErrBody.error.category).toBe('upstream_invalid_request');
+        expect(textErrBody.error.message).toContain(`plain text error for ${r.name}`);
+      }
     });
   });
 });

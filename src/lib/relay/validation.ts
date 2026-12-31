@@ -75,7 +75,7 @@ function checkBase64Length(base64Length: number, limitBytes: number): { valid: b
     const sizeInMB = (approximateBytes / (1024 * 1024)).toFixed(2);
     return {
       valid: false,
-      error: `Base64 image size exceeds the limit of ${formatByteLimit(limitBytes)} (decoded size: ~${sizeInMB}MB; inline base64 adds ~33% to total UTF-8 request body).`,
+      error: `Base64 image size exceeds the limit of ${formatByteLimit(limitBytes)} (decoded size: ~${sizeInMB}MB; inline base64 adds ~33% to total UTF-8 request body — raise RuntimeSettings.maxInlineImageBytes or RELAY_MAX_INLINE_IMAGE_BYTES on VPS/Node if larger HD images are expected).`,
     };
   }
   return { valid: true };

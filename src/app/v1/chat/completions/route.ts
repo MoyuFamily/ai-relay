@@ -13,7 +13,7 @@ import { NextRequest } from 'next/server';
 import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader, readRequestTextWithLimit } from '@/lib/relay';
 import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
 import { mapAnthropicStopReasonToOpenAI, transformAnthropicMessageToOpenAIChat } from '@/lib/relay/transform';
-import { RelayError, RELAY_ERROR_CATEGORY_HEADER, classifyUpstreamHttpStatus, type RelayErrorCategory } from '@/lib/errors';
+import { RelayError, RELAY_ERROR_CATEGORY_HEADER, normalizeUpstreamErrorResponse, type RelayErrorCategory } from '@/lib/errors';
 import { createUsageEvent, getBatchRecorder, type UsageStorage } from '@/lib/usage';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
@@ -802,6 +802,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      let outBody = responseBody;
       const responseHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
         'X-Relay-Provider': provider.name,
@@ -809,10 +810,13 @@ export async function POST(request: NextRequest) {
         'X-Request-ID': traceId,
       };
       if (!response.ok) {
-        responseHeaders[RELAY_ERROR_CATEGORY_HEADER] = classifyUpstreamHttpStatus(response.status);
+        const normalized = normalizeUpstreamErrorResponse(response.status, responseBody, { format: 'openai' });
+        outBody = normalized.body;
+        responseHeaders['Content-Type'] = normalized.contentType;
+        responseHeaders[RELAY_ERROR_CATEGORY_HEADER] = normalized.category;
       }
 
-      return new Response(responseBody, {
+      return new Response(outBody, {
         status: response.status,
         headers: responseHeaders,
       });
