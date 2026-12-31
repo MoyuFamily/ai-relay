@@ -8,7 +8,11 @@ import { requireAdminAuth } from '@/lib/admin/auth';
 import { getRuntimeSettings, saveRuntimeSettings } from '@/lib/admin/runtime-settings';
 import { getDefaultUpstreamTimeoutMs } from '@/lib/relay/relay';
 import { getDefaultMaxConcurrent, getDefaultMaxQueue } from '@/lib/relay/concurrency';
-import { getDefaultMaxInlineImageBytes, getDefaultMaxRequestBytes } from '@/lib/relay/validation';
+import {
+  getDefaultMaxInlineImageBytes,
+  getDefaultMaxRequestBytes,
+  MAX_REQUEST_BYTES_HARD_CAP,
+} from '@/lib/relay/validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -48,7 +52,9 @@ function getEnvDefaults() {
       process.env.RELAY_MAX_REQUEST_BYTES.trim() !== '' &&
       Number.isFinite(rawMaxBytes) &&
       rawMaxBytes >= 0
-        ? Math.floor(rawMaxBytes)
+        ? rawMaxBytes === 0
+          ? 0
+          : Math.min(MAX_REQUEST_BYTES_HARD_CAP, Math.max(1_024, Math.floor(rawMaxBytes)))
         : getDefaultMaxRequestBytes(),
     maxInlineImageBytes:
       process.env.RELAY_MAX_INLINE_IMAGE_BYTES !== undefined &&

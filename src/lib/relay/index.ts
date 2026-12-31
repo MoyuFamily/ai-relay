@@ -15,6 +15,7 @@ export {
   record429,
   record5xx,
   recordSuccess,
+  releaseHalfOpenProbe,
   getRateLimiterStats,
   getBackoffDelay,
 } from './rate-limiter';
@@ -23,7 +24,14 @@ export {
   validateBase64ImageSizes,
   validateRequestSize,
   validateContentLengthHeader,
+  readRequestTextWithLimit,
+  getUtf8ByteLength,
   getDefaultMaxRequestBytes,
+  getSoftMaxRequestBytes,
+  getEffectiveMaxRequestBytes,
+  getHardMaxRequestBytes,
   getDefaultMaxInlineImageBytes,
   getMaxInlineImageBytes,
+  MAX_REQUEST_BYTES_HARD_CAP,
+  VERCEL_PLATFORM_MAX_REQUEST_BYTES,
 } from './validation';

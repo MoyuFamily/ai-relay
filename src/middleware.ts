@@ -21,7 +21,7 @@ const DEFAULT_ALLOW_HEADERS = [
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': DEFAULT_ALLOW_HEADERS,
-  'Access-Control-Expose-Headers': 'X-Relay-Provider, X-Relay-Key, X-Request-ID, Retry-After',
+  'Access-Control-Expose-Headers': 'X-Relay-Provider, X-Relay-Key, X-Request-ID, X-Relay-Error-Category, Retry-After',
   'Access-Control-Max-Age': '86400',
 };
 

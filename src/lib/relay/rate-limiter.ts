@@ -29,6 +29,7 @@ const JITTER_FACTOR = 0.3;            // ±30% random jitter
 /** Circuit breaker parameters */
 export const CIRCUIT_BREAKER_THRESHOLD = 5;  // consecutive 429/5xx failures to trip
 export const CIRCUIT_BREAKER_RESET_MS = 120_000;  // 2min cooldown before half-open
+export const CIRCUIT_BREAKER_PROBE_TIMEOUT_MS = 30_000;  // max lease for a single half-open probe
 
 /** Token bucket parameters */
 const TOKEN_BUCKET_CAPACITY = 60;     // max burst size
@@ -72,6 +73,8 @@ interface CircuitBreakerState {
   consecutiveFailures: number;
   lastFailureAt: number;
   openedAt: number;
+  probeInFlight: boolean;
+  probeStartedAt: number;
   lastFailureStatus?: number;
   lastFailureReason?: string;
 }
@@ -110,6 +113,8 @@ function getCircuit(provider: string): CircuitBreakerState {
       consecutiveFailures: 0,
       lastFailureAt: 0,
       openedAt: 0,
+      probeInFlight: false,
+      probeStartedAt: 0,
     };
     circuits.set(provider, circuit);
   }
@@ -118,24 +123,58 @@ function getCircuit(provider: string): CircuitBreakerState {
 
 /**
  * Check if the circuit allows a request through.
- * Returns true if the request should proceed, false if circuit is open.
+ * - `closed`: always allowed.
+ * - `open`: denied until `CIRCUIT_BREAKER_RESET_MS` elapses; once elapsed, transitions
+ *   to `half-open` and grants a single in-flight probe lease (`probeInFlight = true`).
+ * - `half-open`: allows at most ONE concurrent probe at a time. Additional concurrent
+ *   callers receive `false` (routing immediately to fallback) unless the active probe
+ *   lease exceeds `probeTimeoutMs`, in which case the expired lease is reclaimed.
  */
-export function circuitAllows(provider: string): boolean {
+export function circuitAllows(
+  provider: string,
+  probeTimeoutMs: number = CIRCUIT_BREAKER_PROBE_TIMEOUT_MS
+): boolean {
   const circuit = getCircuit(provider);
+  const now = Date.now();
 
   if (circuit.state === 'closed') return true;
 
   if (circuit.state === 'open') {
-    // Check if cooldown period has elapsed → transition to half-open
-    if (Date.now() - circuit.openedAt >= CIRCUIT_BREAKER_RESET_MS) {
+    // Check if cooldown period has elapsed → transition to half-open with single probe lease
+    if (now - circuit.openedAt >= CIRCUIT_BREAKER_RESET_MS) {
       circuit.state = 'half-open';
-      return true; // Allow one probe request
+      circuit.probeInFlight = true;
+      circuit.probeStartedAt = now;
+      return true;
     }
     return false;
   }
 
-  // half-open: allow the probe
+  // half-open: enforce single concurrent probe with lease expiry guard
+  if (circuit.probeInFlight) {
+    if (now - circuit.probeStartedAt >= probeTimeoutMs) {
+      circuit.probeStartedAt = now;
+      return true; // Reclaim timed-out probe lease
+    }
+    return false;
+  }
+
+  circuit.probeInFlight = true;
+  circuit.probeStartedAt = now;
   return true;
+}
+
+/**
+ * Release an active half-open probe lease without marking the provider healthy or
+ * tripping the circuit (used when a probe aborts, hits a non-circuit 4xx, or fails
+ * before reaching upstream).
+ */
+export function releaseHalfOpenProbe(provider: string): void {
+  const circuit = circuits.get(provider);
+  if (circuit && circuit.state === 'half-open' && circuit.probeInFlight) {
+    circuit.probeInFlight = false;
+    circuit.probeStartedAt = 0;
+  }
 }
 
 /**
@@ -145,6 +184,8 @@ export function circuitRecordSuccess(provider: string): void {
   const circuit = getCircuit(provider);
   circuit.state = 'closed';
   circuit.consecutiveFailures = 0;
+  circuit.probeInFlight = false;
+  circuit.probeStartedAt = 0;
   circuit.lastFailureStatus = undefined;
   circuit.lastFailureReason = undefined;
 }
@@ -164,6 +205,8 @@ export function circuitRecordFailure(
   const now = Date.now();
   circuit.consecutiveFailures += 1;
   circuit.lastFailureAt = now;
+  circuit.probeInFlight = false;
+  circuit.probeStartedAt = 0;
   if (statusCode !== undefined) {
     circuit.lastFailureStatus = statusCode;
   }
@@ -209,21 +252,29 @@ export function circuitRecord5xx(
 /**
  * Get circuit breaker status for diagnostics.
  */
-export function getCircuitStatus(provider: string): {
+export function getCircuitStatus(
+  provider: string,
+  probeTimeoutMs: number = CIRCUIT_BREAKER_PROBE_TIMEOUT_MS
+): {
   state: CircuitState;
   consecutiveFailures: number;
   cooldownRemainingMs: number;
+  probeInFlight?: boolean;
   lastFailureStatus?: number;
 } {
   const circuit = getCircuit(provider);
+  const now = Date.now();
   const cooldownRemainingMs =
     circuit.state === 'open'
-      ? Math.max(0, CIRCUIT_BREAKER_RESET_MS - (Date.now() - circuit.openedAt))
-      : 0;
+      ? Math.max(0, CIRCUIT_BREAKER_RESET_MS - (now - circuit.openedAt))
+      : circuit.state === 'half-open' && circuit.probeInFlight
+        ? Math.max(0, probeTimeoutMs - (now - circuit.probeStartedAt))
+        : 0;
   return {
     state: circuit.state,
     consecutiveFailures: circuit.consecutiveFailures,
     cooldownRemainingMs,
+    ...(circuit.state === 'half-open' ? { probeInFlight: circuit.probeInFlight } : {}),
     ...(circuit.lastFailureStatus !== undefined ? { lastFailureStatus: circuit.lastFailureStatus } : {}),
   };
 }
@@ -296,6 +347,9 @@ export function getTokenBucketStatus(provider: string): {
 export interface RateLimitDecision {
   allowed: boolean;
   circuitOpen?: boolean;
+  halfOpenBusy?: boolean;
+  acquiredHalfOpenProbe?: boolean;
+  lastFailureStatus?: number;
   reason?: string;
   retryAfterMs?: number;
 }
@@ -306,21 +360,43 @@ export interface RateLimitDecision {
  *
  * Call this BEFORE making the upstream request.
  */
-export function checkRateLimit(provider: string): RateLimitDecision {
+export function checkRateLimit(
+  provider: string,
+  options?: { probeTimeoutMs?: number }
+): RateLimitDecision {
+  const probeTimeoutMs = options?.probeTimeoutMs ?? CIRCUIT_BREAKER_PROBE_TIMEOUT_MS;
+
   // Layer 1: Circuit breaker
-  if (!circuitAllows(provider)) {
-    const status = getCircuitStatus(provider);
+  if (!circuitAllows(provider, probeTimeoutMs)) {
+    const status = getCircuitStatus(provider, probeTimeoutMs);
     const lastLabel = status.lastFailureStatus ? `, last HTTP ${status.lastFailureStatus}` : '';
+    if (status.state === 'half-open') {
+      return {
+        allowed: false,
+        circuitOpen: true,
+        halfOpenBusy: true,
+        lastFailureStatus: status.lastFailureStatus,
+        reason: `circuit breaker half-open probe already in flight for ${provider} (retry in ${Math.max(1, Math.ceil(status.cooldownRemainingMs / 1000))}s)`,
+        retryAfterMs: Math.max(1_000, status.cooldownRemainingMs),
+      };
+    }
     return {
       allowed: false,
       circuitOpen: true,
+      lastFailureStatus: status.lastFailureStatus,
       reason: `circuit breaker open for ${provider} (${status.consecutiveFailures} consecutive failures${lastLabel}, cooldown ${Math.ceil(status.cooldownRemainingMs / 1000)}s remaining)`,
       retryAfterMs: status.cooldownRemainingMs,
     };
   }
 
+  const circuit = getCircuit(provider);
+  const acquiredHalfOpenProbe = circuit.state === 'half-open' && circuit.probeInFlight;
+
   // Layer 2: Token bucket
   if (!tokenBucketConsume(provider)) {
+    if (acquiredHalfOpenProbe) {
+      releaseHalfOpenProbe(provider);
+    }
     return {
       allowed: false,
       reason: `rate limit exceeded for ${provider} (token bucket empty)`,
@@ -328,7 +404,10 @@ export function checkRateLimit(provider: string): RateLimitDecision {
     };
   }
 
-  return { allowed: true };
+  return {
+    allowed: true,
+    ...(acquiredHalfOpenProbe ? { acquiredHalfOpenProbe: true } : {}),
+  };
 }
 
 /**

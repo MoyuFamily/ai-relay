@@ -641,9 +641,44 @@ export async function getFallbackChain(
   return fallback;
 }
 
+export const MAX_FALLBACK_HOPS = 8;
+
+interface ParsedFallbackEntry {
+  provider: string;
+  model: string | null; // lowercased trimmed explicit model, or null when unqualified
+  raw: string;
+}
+
+function parseFallbackEntry(entry: string): ParsedFallbackEntry {
+  const trimmed = entry.trim();
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx >= 0) {
+    const provider = trimmed.slice(0, colonIdx).trim();
+    const rawModel = trimmed.slice(colonIdx + 1).trim();
+    return {
+      provider,
+      model: rawModel ? rawModel.toLowerCase() : null,
+      raw: trimmed,
+    };
+  }
+  return {
+    provider: trimmed,
+    model: null,
+    raw: trimmed,
+  };
+}
+
+function formatFallbackNode(provider: string, model: string | null): string {
+  return model ? `${provider}:${model}` : provider;
+}
+
 /**
- * Detect circular fallback configurations using DFS.
- * Returns the cycle path (e.g. ['openai', 'anthropic', 'openai']) if a cycle is found, otherwise null.
+ * Detect circular fallback configurations using DFS over `(provider, model)` state nodes.
+ * - Allows same-provider model downgrades (e.g. `openai -> hub_linux_do -> evomap_ai -> openai:gpt-5.6-luna`).
+ * - Blocks unqualified self/cross-provider cycles (`openai -> openai`, `openai -> anthropic -> openai`),
+ *   duplicate same-provider same-model entries (`openai:gpt-5.6-luna` repeated), and transitive
+ *   cross-provider model loops (`openai -> anthropic:m1 -> openai:m2 -> anthropic:m1`).
+ * Returns the cycle path if a cycle is found, otherwise null.
  */
 export async function detectFallbackCycle(
   providerName: string,
@@ -652,20 +687,28 @@ export async function detectFallbackCycle(
   const { getAllProviders } = await import('../providers');
   const allProviders = await getAllProviders();
 
-  const fallbackGraph: Record<string, string[]> = {};
-  const stripModel = (entry: string) => {
-    const colonIdx = entry.indexOf(':');
-    return colonIdx >= 0 ? entry.slice(0, colonIdx) : entry;
-  };
+  // Check duplicate normalized targets within the proposed chain itself
+  // (e.g. same provider + same model listed twice).
+  const seenInProposed = new Set<string>();
+  for (const rawEntry of proposedChain) {
+    const parsed = parseFallbackEntry(rawEntry);
+    const key = formatFallbackNode(parsed.provider, parsed.model);
+    if (seenInProposed.has(key)) {
+      return [key, key];
+    }
+    seenInProposed.add(key);
+  }
+
+  const fallbackGraph: Record<string, ParsedFallbackEntry[]> = {};
   await Promise.all(
     Object.keys(allProviders).map(async (pName) => {
       if (pName === providerName) {
-        fallbackGraph[pName] = proposedChain.map(stripModel);
+        fallbackGraph[pName] = proposedChain.map(parseFallbackEntry);
       } else {
         const prov = allProviders[pName];
         const staticFallbacks = prov.fallbackProviders || (prov.fallbackProvider ? [prov.fallbackProvider] : []);
         const chain = await getFallbackChain(pName, staticFallbacks);
-        fallbackGraph[pName] = chain.map(stripModel);
+        fallbackGraph[pName] = chain.map(parseFallbackEntry);
       }
     })
   );
@@ -674,7 +717,8 @@ export async function detectFallbackCycle(
   const path: string[] = [];
   const pathSet = new Set<string>();
 
-  function dfs(node: string): string[] | null {
+  function dfs(currentProvider: string, currentModel: string | null): string[] | null {
+    const node = formatFallbackNode(currentProvider, currentModel);
     if (pathSet.has(node)) {
       const cycleStartIdx = path.indexOf(node);
       return [...path.slice(cycleStartIdx), node];
@@ -682,12 +726,35 @@ export async function detectFallbackCycle(
     if (visited.has(node)) {
       return null;
     }
+
     path.push(node);
     pathSet.add(node);
 
-    const neighbors = fallbackGraph[node] || [];
-    for (const neighbor of neighbors) {
-      const cycle = dfs(neighbor);
+    const neighbors = fallbackGraph[currentProvider] || [];
+    for (const edge of neighbors) {
+      if (!edge.provider) continue;
+
+      if (edge.provider === currentProvider) {
+        // Unqualified self-fallback (`A -> A`) is always a same-provider same-model cycle.
+        if (!edge.model) {
+          return [...path, node];
+        }
+        // Same provider + same explicit model (`A:m -> A:m`) is a true cycle.
+        if (currentModel && edge.model === currentModel) {
+          return [...path, formatFallbackNode(edge.provider, edge.model)];
+        }
+        // Same provider + DIFFERENT explicit model (`A -> A:m`, e.g. `openai -> ... -> openai:gpt-5.6-luna`):
+        // terminal model-downgrade step within the provider's flat fallback chain; only check
+        // if that exact (provider, model) node is already on the current active path.
+        const targetNode = formatFallbackNode(edge.provider, edge.model);
+        if (pathSet.has(targetNode)) {
+          const cycleStartIdx = path.indexOf(targetNode);
+          return [...path.slice(cycleStartIdx), targetNode];
+        }
+        continue;
+      }
+
+      const cycle = dfs(edge.provider, edge.model);
       if (cycle) return cycle;
     }
 
@@ -697,7 +764,7 @@ export async function detectFallbackCycle(
     return null;
   }
 
-  return dfs(providerName);
+  return dfs(providerName, null);
 }
 
 /**
@@ -708,6 +775,10 @@ export async function setFallbackChain(
   providerName: string,
   chain: string[]
 ): Promise<void> {
+  if (chain.length > MAX_FALLBACK_HOPS) {
+    throw new Error(`Fallback chain exceeds maximum allowed hops (${MAX_FALLBACK_HOPS}).`);
+  }
+
   const cycle = await detectFallbackCycle(providerName, chain);
   if (cycle) {
     throw new Error(`Circular fallback detected: ${cycle.join(' -> ')}`);

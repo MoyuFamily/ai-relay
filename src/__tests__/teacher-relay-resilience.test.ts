@@ -19,10 +19,18 @@ import { clearProvidersCache, resolveFallbackModel } from '@/lib/providers/resol
 import { inferModelMetadata } from '@/lib/providers/model-metadata';
 import {
   getDefaultMaxInlineImageBytes,
+  getDefaultMaxRequestBytes,
+  getHardMaxRequestBytes,
   getMaxInlineImageBytes,
+  getSoftMaxRequestBytes,
+  getUtf8ByteLength,
+  MAX_REQUEST_BYTES_HARD_CAP,
+  readRequestTextWithLimit,
   validateBase64ImageSizes,
+  validateRequestSize,
 } from '@/lib/relay/validation';
 import {
+  CIRCUIT_BREAKER_PROBE_TIMEOUT_MS,
   CIRCUIT_BREAKER_RESET_MS,
   CIRCUIT_BREAKER_THRESHOLD,
   __resetRateLimiterForTests,
@@ -32,11 +40,20 @@ import {
   record429,
   record5xx,
   recordSuccess,
+  releaseHalfOpenProbe,
 } from '@/lib/relay/rate-limiter';
 import * as rateLimiter from '@/lib/relay/rate-limiter';
 import { __resetKeyPoolsForTests } from '@/lib/relay/key-pool';
-import { __resetFailoverSurgeForTests, recordFailoverSaved } from '@/lib/relay/failover-stats';
+import {
+  __resetFailoverSurgeForTests,
+  getFailoverSurgeTrackedCountForTests,
+  MAX_TRACKED_SURGE_PROVIDERS,
+  pruneExpiredFailoverSurgeWindows,
+  recordFailoverSaved,
+} from '@/lib/relay/failover-stats';
 import { relayRequest } from '@/lib/relay/relay';
+import { RELAY_ERROR_CATEGORY_HEADER } from '@/lib/errors';
+import { middleware } from '@/middleware';
 import {
   __resetAlertDedupForTests,
   sendCircuitBreakerAlert,
@@ -81,6 +98,7 @@ describe('Phase 0 Teacher relay resilience', () => {
     vi.unstubAllEnvs();
     process.env = { ...originalEnv };
     delete (global as any)._mockKVInstance;
+    delete (globalThis as any)[Symbol.for('__cloudflare-context__')];
     __adminConfigCacheForTests.resetClients();
     __resetDefaultConfigStore();
     __resetRuntimeSettingsCacheForTests();
@@ -450,8 +468,23 @@ describe('Phase 0 Teacher relay resilience', () => {
         supportsVision: false,
       });
 
-      // Explicit upstream metadata override is still respected
+      // P2-4: Strict heuristic — unknown vendor prefixes and explicit text-only suffixes must NOT be flagged as vision
+      expect(inferModelMetadata('vendor-gpt-6-text')).toMatchObject({
+        supportsVision: false,
+      });
+      expect(inferModelMetadata('vendor-gpt-6-luna')).toMatchObject({
+        supportsVision: false,
+      });
+      expect(inferModelMetadata('evomap-gpt-6-text')).toMatchObject({
+        supportsVision: false,
+      });
+      expect(inferModelMetadata('evomap-gpt-5-text-only')).toMatchObject({
+        supportsVision: false,
+      });
+
+      // Explicit upstream metadata override is still respected in both directions
       expect(inferModelMetadata('evomap-gpt-6-luna', { supportsVision: false }).supportsVision).toBe(false);
+      expect(inferModelMetadata('vendor-gpt-6-text', { supportsVision: true }).supportsVision).toBe(true);
     });
   });
 
@@ -675,6 +708,883 @@ describe('Phase 0 Teacher relay resilience', () => {
       expect(adapterCard.card.header.title.content).toContain('AI-Relay Key 告警 — inferaft_com');
       expect(JSON.stringify(adapterCard.card.elements)).toContain('Key 健康');
       expect(JSON.stringify(adapterCard.card.elements)).toContain('Auth failed (401)');
+    });
+  });
+
+  describe('P1-1: Same-provider different-model fallback chain (openai -> hub -> evomap -> openai:gpt-5.6-luna)', () => {
+    it('executes the full Plan C vision chain including final same-provider model downgrade, and skips true same-model repeats', async () => {
+      vi.spyOn(rateLimiter, 'backoffSleep').mockResolvedValue(0);
+
+      await saveCustomProvider({
+        name: 'hub_linux_do',
+        displayName: 'Hub LinuxDo',
+        baseUrl: 'https://hub.example.com/v1',
+        modelPrefixes: ['hub-'],
+        headerFormat: 'openai',
+        envKeyField: 'HUB_LINUX_DO_KEYS',
+        modelMapping: { 'gpt-6-luna': 'hub-gpt-6-luna' },
+        models: [{ id: 'hub-gpt-6-luna', displayName: 'Hub GPT-6 Luna', contextWindow: 1000000, supportsVision: true }],
+        isCustom: true,
+      });
+      await saveCustomProvider({
+        name: 'evomap_ai',
+        displayName: 'EvoMap AI',
+        baseUrl: 'https://evomap.example.com/v1',
+        modelPrefixes: ['evomap-'],
+        headerFormat: 'openai',
+        envKeyField: 'EVOMAP_AI_KEYS',
+        modelMapping: { 'gpt-6-luna': 'evomap-gpt-6-luna' },
+        models: [{ id: 'evomap-gpt-6-luna', displayName: 'EvoMap GPT-6 Luna', contextWindow: 1000000, supportsVision: true }],
+        isCustom: true,
+      });
+
+      await setManagedKeys('openai', ['sk-openai-1']);
+      await setManagedKeys('hub_linux_do', ['sk-hub-1']);
+      await setManagedKeys('evomap_ai', ['sk-evomap-1']);
+
+      // Validate PUT /api/admin/providers/openai/fallbacks accepts openai:gpt-5.6-luna
+      vi.stubEnv('RELAY_ADMIN_KEY', 'admin-secret-key');
+      const { PUT: putFallbacks } = await import('@/app/api/admin/providers/[provider]/fallbacks/route');
+      const fbRes = await putFallbacks(
+        new NextRequest('http://localhost/api/admin/providers/openai/fallbacks', {
+          method: 'PUT',
+          headers: {
+            Authorization: 'Bearer admin-secret-key',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            fallbacks: ['hub_linux_do', 'evomap_ai', 'openai:gpt-5.6-luna'],
+          }),
+        }),
+        { params: Promise.resolve({ provider: 'openai' }) }
+      );
+      expect(fbRes.status).toBe(200);
+
+      const calls: Array<{ url: string; model: string }> = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const parsed = JSON.parse(String(init?.body));
+        calls.push({ url, model: parsed.model });
+
+        // Fail first 3 hops (openai gpt-6-luna, hub_linux_do, evomap_ai); succeed on hop 4 (openai gpt-5.6-luna)
+        if (url.includes('api.openai.com') && parsed.model === 'gpt-5.6-luna') {
+          return new Response(
+            JSON.stringify({
+              id: 'chatcmpl-escape-hatch',
+              object: 'chat.completion',
+              model: 'gpt-5.6-luna',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'rescued' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: 'temporary 503' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      const rescued = await relayRequest({
+        model: 'gpt-6-luna',
+        messages: [{ role: 'user', content: 'grade homework image' }],
+      });
+
+      expect(rescued.provider.name).toBe('openai');
+      expect(calls).toEqual([
+        { url: 'https://api.openai.com/v1/chat/completions', model: 'gpt-6-luna' },
+        { url: 'https://hub.example.com/v1/chat/completions', model: 'hub-gpt-6-luna' },
+        { url: 'https://evomap.example.com/v1/chat/completions', model: 'evomap-gpt-6-luna' },
+        { url: 'https://api.openai.com/v1/chat/completions', model: 'gpt-5.6-luna' },
+      ]);
+
+      // When request ALREADY starts on `openai` with `gpt-5.6-luna`, final `openai:gpt-5.6-luna` MUST be skipped
+      calls.length = 0;
+      __resetRateLimiterForTests();
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const parsed = JSON.parse(String(init?.body));
+        calls.push({ url, model: parsed.model });
+        return new Response(JSON.stringify({ error: { message: 'upstream 502' } }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      await expect(
+        relayRequest({
+          model: 'gpt-5.6-luna',
+          messages: [{ role: 'user', content: 'same model loop guard' }],
+        })
+      ).rejects.toMatchObject({ status: 502 });
+
+      // openai called ONLY ONCE (at primary), never repeated at hop 4
+      expect(calls.filter((c) => c.url.includes('api.openai.com'))).toHaveLength(1);
+    });
+  });
+
+  describe('P1-2: Half-open single concurrent probe lease', () => {
+    it('allows only one concurrent probe in half-open, routes concurrent requests away, and recovers on success/failure/timeout', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-31T06:00:00Z'));
+
+      // Trip circuit open
+      for (let i = 0; i < CIRCUIT_BREAKER_THRESHOLD; i++) {
+        record5xx('probe_provider', 502);
+      }
+      expect(getCircuitStatus('probe_provider').state).toBe('open');
+
+      // Advance past cooldown -> first caller acquires half-open probe lease
+      vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
+      const first = checkRateLimit('probe_provider');
+      expect(first.allowed).toBe(true);
+      expect(first.acquiredHalfOpenProbe).toBe(true);
+      expect(getCircuitStatus('probe_provider')).toMatchObject({
+        state: 'half-open',
+        probeInFlight: true,
+      });
+
+      // Concurrent callers while probe is in flight MUST be blocked (halfOpenBusy=true)
+      const second = checkRateLimit('probe_provider');
+      const third = checkRateLimit('probe_provider');
+      expect(second.allowed).toBe(false);
+      expect(second.circuitOpen).toBe(true);
+      expect(second.halfOpenBusy).toBe(true);
+      expect(third.allowed).toBe(false);
+      expect(third.halfOpenBusy).toBe(true);
+
+      // Probe lease timeout reclaims the slot so circuit never deadlocks
+      vi.advanceTimersByTime(CIRCUIT_BREAKER_PROBE_TIMEOUT_MS + 1);
+      const reclaimed = checkRateLimit('probe_provider');
+      expect(reclaimed.allowed).toBe(true);
+      expect(reclaimed.acquiredHalfOpenProbe).toBe(true);
+
+      // Explicit release frees the slot immediately without closing circuit
+      releaseHalfOpenProbe('probe_provider');
+      expect(getCircuitStatus('probe_provider')).toMatchObject({
+        state: 'half-open',
+        probeInFlight: false,
+      });
+
+      // Probe fails -> immediately re-opens circuit
+      expect(checkRateLimit('probe_provider').allowed).toBe(true);
+      const failedProbe = record5xx('probe_provider', 503);
+      expect(failedProbe.state).toBe('open');
+      expect(failedProbe.openedNow).toBe(true);
+      expect(checkRateLimit('probe_provider').allowed).toBe(false);
+
+      // Next cooldown elapses -> probe succeeds -> closes circuit and allows concurrency again
+      vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
+      expect(checkRateLimit('probe_provider').allowed).toBe(true);
+      recordSuccess('probe_provider');
+      expect(getCircuitStatus('probe_provider')).toMatchObject({
+        state: 'closed',
+        consecutiveFailures: 0,
+      });
+      expect(checkRateLimit('probe_provider').allowed).toBe(true);
+      expect(checkRateLimit('probe_provider').allowed).toBe(true);
+    });
+
+    it('routes concurrent in-flight requests to fallback while a single half-open probe executes in relayRequest', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-31T06:30:00Z'));
+
+      await saveCustomProvider({
+        name: 'backup_probe',
+        displayName: 'Backup Probe',
+        baseUrl: 'https://backup-probe.example.com/v1',
+        modelPrefixes: ['gpt-'],
+        headerFormat: 'openai',
+        envKeyField: 'BACKUP_PROBE_KEYS',
+        tier: 2,
+        isCustom: true,
+      });
+      await setProviderOverride('openai', { tier: 1 });
+      await setManagedKeys('openai', ['sk-openai-probe']);
+      await setManagedKeys('backup_probe', ['sk-backup-probe']);
+      await setFallbackChain('openai', ['backup_probe']);
+
+      for (let i = 0; i < CIRCUIT_BREAKER_THRESHOLD; i++) {
+        record5xx('openai', 502);
+      }
+      vi.advanceTimersByTime(CIRCUIT_BREAKER_RESET_MS + 1);
+
+      let resolvePrimaryProbe!: (res: Response) => void;
+      let openaiCalls = 0;
+      let backupCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+        const url = String(input);
+        if (url.includes('api.openai.com')) {
+          openaiCalls += 1;
+          return new Promise<Response>((resolve) => {
+            resolvePrimaryProbe = resolve;
+          });
+        }
+        backupCalls += 1;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'chatcmpl-backup',
+              object: 'chat.completion',
+              model: 'gpt-6-luna',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'from-backup' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      });
+
+      const probeReq = relayRequest({
+        model: 'gpt-6-luna',
+        messages: [{ role: 'user', content: 'probe-1' }],
+      });
+      const concurrentReq = relayRequest({
+        model: 'gpt-6-luna',
+        messages: [{ role: 'user', content: 'concurrent-2' }],
+      });
+
+      // Concurrent request immediately takes backup without hitting openai
+      const concurrentRes = await concurrentReq;
+      expect(concurrentRes.provider.name).toBe('backup_probe');
+      expect(openaiCalls).toBe(1);
+      expect(backupCalls).toBe(1);
+
+      // Finish the single half-open probe with 200 -> closes circuit
+      resolvePrimaryProbe(
+        new Response(
+          JSON.stringify({
+            id: 'chatcmpl-primary',
+            object: 'chat.completion',
+            model: 'gpt-6-luna',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'from-primary' }, finish_reason: 'stop' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      const probeRes = await probeReq;
+      expect(probeRes.provider.name).toBe('openai');
+      expect(getCircuitStatus('openai').state).toBe('closed');
+    });
+  });
+
+  describe('P1-3, P1-4 & P2-1: Bounded streaming body reads, hard/soft caps, UTF-8 byte length & Cloudflare contract', () => {
+    it('aborts streaming reads immediately upon exceeding limit without pulling remaining chunks', async () => {
+      let chunksPulled = 0;
+      let streamCanceled = false;
+      const chunk = new Uint8Array(1024).fill(65); // 1 KiB per chunk
+
+      const bodyStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled += 1;
+          if (chunksPulled > 20) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          streamCanceled = true;
+        },
+      });
+
+      const req = new Request('http://localhost/v1/chat/completions', {
+        method: 'POST',
+        body: bodyStream,
+        // @ts-expect-error duplex is required in Node fetch Request with ReadableStream body
+        duplex: 'half',
+      });
+
+      const res = await readRequestTextWithLimit(req, 3 * 1024); // 3 KiB cap
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toBe('too_large');
+      }
+      expect(streamCanceled).toBe(true);
+      expect(chunksPulled).toBeLessThanOrEqual(5); // stopped early instead of reading all 20 chunks
+    });
+
+    it('keeps un-disableable 100 MiB hard cap when maxRequestBytes=0, clamps env var to 100 MiB, and measures UTF-8 bytes accurately', async () => {
+      expect(getHardMaxRequestBytes()).toBe(MAX_REQUEST_BYTES_HARD_CAP);
+
+      // Soft cap disabled (0) -> 50 MiB passes, > 100 MiB STILL rejected by hard cap
+      vi.stubEnv('RELAY_MAX_REQUEST_BYTES', '0');
+      expect(getSoftMaxRequestBytes()).toBe(0);
+      expect(validateRequestSize(50 * 1024 * 1024).valid).toBe(true);
+      const overHard = validateRequestSize(MAX_REQUEST_BYTES_HARD_CAP + 1);
+      expect(overHard.valid).toBe(false);
+      expect(overHard.error).toContain('hard cap');
+
+      // Env var above 100 MiB is clamped to 100 MiB (matching admin settings API)
+      vi.stubEnv('RELAY_MAX_REQUEST_BYTES', String(200 * 1024 * 1024));
+      expect(getSoftMaxRequestBytes()).toBe(MAX_REQUEST_BYTES_HARD_CAP);
+
+      // VPS/Node default (10 MiB) supports >= 8 MiB Teacher payloads; Vercel defaults to ~4.5 MiB
+      delete process.env.RELAY_MAX_REQUEST_BYTES;
+      expect(getDefaultMaxRequestBytes()).toBe(10 * 1024 * 1024);
+      expect(validateRequestSize(8.5 * 1024 * 1024).valid).toBe(true);
+
+      vi.stubEnv('VERCEL', '1');
+      expect(getDefaultMaxRequestBytes()).toBe(Math.floor(4.5 * 1024 * 1024));
+      expect(validateRequestSize(5 * 1024 * 1024).valid).toBe(false);
+      delete process.env.VERCEL;
+
+      // UTF-8 accuracy: 500 Chinese chars = 500 UTF-16 code units (< 1024), but 1500 UTF-8 bytes (> 1024)!
+      const cjkPayload = JSON.stringify({ model: 'gpt-6-luna', messages: [{ role: 'user', content: '批'.repeat(500) }] });
+      expect(cjkPayload.length).toBeLessThan(1024);
+      expect(getUtf8ByteLength(cjkPayload)).toBeGreaterThan(1024);
+
+      vi.stubEnv('RELAY_MAX_REQUEST_BYTES', '1024');
+      vi.stubEnv('RELAY_API_KEY', 'relay-utf8-key');
+      const { POST } = await import('@/app/v1/chat/completions/route');
+      const cjkRes = await POST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer relay-utf8-key',
+            'Content-Type': 'application/json',
+            'X-Request-ID': 'trace-utf8-limit',
+          },
+          body: cjkPayload,
+        })
+      );
+      expect(cjkRes.status).toBe(400);
+      expect(cjkRes.headers.get('X-Request-ID')).toBe('trace-utf8-limit');
+      expect(cjkRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+    });
+
+    it('P2-1 Cloudflare path skips per-image 1 MiB scan while still enforcing total UTF-8 maxRequestBytes', async () => {
+      vi.stubEnv('CF_PAGES', '1');
+      (globalThis as any)[Symbol.for('__cloudflare-context__')] = { env: {} };
+      vi.stubEnv('RELAY_API_KEY', 'relay-cf-key');
+      vi.stubEnv('OPENAI_KEYS', 'sk-openai-cf');
+      vi.stubEnv('RELAY_DAILY_LIMIT', '0');
+      vi.stubEnv('RELAY_MONTHLY_LIMIT', '0');
+
+      const img1_8MbBase64 = 'A'.repeat(2_400_000); // ~1.8 MiB decoded (> 1 MiB per-image default, < 10 MiB total)
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              id: 'chatcmpl-cf',
+              object: 'chat.completion',
+              model: 'gpt-6-luna',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'cf-ok' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+      );
+
+      const { POST } = await import('@/app/v1/chat/completions/route');
+      const passRes = await POST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer relay-cf-key',
+            'Content-Type': 'application/json',
+            'X-Request-ID': 'trace-cf-pass',
+          },
+          body: JSON.stringify({
+            model: 'gpt-6-luna',
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${img1_8MbBase64}` } }],
+              },
+            ],
+          }),
+        })
+      );
+      expect(passRes.status).toBe(200);
+      expect(passRes.headers.get('X-Request-ID')).toBe('trace-cf-pass');
+
+      // Total request cap is still enforced on Cloudflare
+      vi.stubEnv('RELAY_MAX_REQUEST_BYTES', String(1024 * 1024)); // 1 MiB total cap
+      const failRes = await POST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer relay-cf-key',
+            'Content-Type': 'application/json',
+            'X-Request-ID': 'trace-cf-too-large',
+          },
+          body: JSON.stringify({
+            model: 'gpt-6-luna',
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${img1_8MbBase64}` } }],
+              },
+            ],
+          }),
+        })
+      );
+      expect(failRes.status).toBe(400);
+      expect(failRes.headers.get('X-Request-ID')).toBe('trace-cf-too-large');
+    });
+  });
+
+  describe('P1-5: X-Request-ID & X-Relay-Error-Category response header contracts across all three /v1/* routes', () => {
+    it('sets X-Request-ID on every early error, quota error, success, stream, fallback, and 502 across chat, responses, and messages', async () => {
+      vi.stubEnv('RELAY_API_KEY', 'relay-contract-key');
+      vi.stubEnv('OPENAI_KEYS', 'sk-openai-contract');
+      vi.stubEnv('CLAUDE_KEYS', 'sk-claude-contract');
+      vi.stubEnv('RELAY_DAILY_LIMIT', '0');
+      vi.stubEnv('RELAY_MONTHLY_LIMIT', '0');
+
+      const { POST: chatPOST } = await import('@/app/v1/chat/completions/route');
+      const { POST: responsesPOST } = await import('@/app/v1/responses/route');
+      const { POST: messagesPOST } = await import('@/app/v1/messages/route');
+
+      const routes: Array<{
+        name: string;
+        url: string;
+        post: (req: NextRequest) => Promise<Response>;
+        authHeader: Record<string, string>;
+        validBody: Record<string, unknown>;
+        missingFieldBody: Record<string, unknown>;
+      }> = [
+        {
+          name: 'chat',
+          url: 'http://localhost/v1/chat/completions',
+          post: chatPOST,
+          authHeader: { Authorization: 'Bearer relay-contract-key' },
+          validBody: { model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] },
+          missingFieldBody: { model: 'gpt-6-luna' },
+        },
+        {
+          name: 'responses',
+          url: 'http://localhost/v1/responses',
+          post: responsesPOST,
+          authHeader: { Authorization: 'Bearer relay-contract-key' },
+          validBody: { model: 'gpt-6-luna', input: 'hi' },
+          missingFieldBody: { model: 'gpt-6-luna' },
+        },
+        {
+          name: 'messages',
+          url: 'http://localhost/v1/messages',
+          post: messagesPOST,
+          authHeader: { 'x-api-key': 'relay-contract-key' },
+          validBody: { model: 'claude-sonnet-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+          missingFieldBody: { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'hi' }] },
+        },
+      ];
+
+      for (const r of routes) {
+        // 1. Auth failure (401)
+        const authRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-auth` },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(authRes.status).toBe(401);
+        expect(authRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-auth`);
+        expect(authRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_auth');
+
+        // 2. Invalid JSON (400)
+        const badJsonRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-json` },
+            body: '{not-json',
+          })
+        );
+        expect(badJsonRes.status).toBe(400);
+        expect(badJsonRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-json`);
+        expect(badJsonRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+
+        // 3. Oversized Content-Length header & oversized streaming body (400)
+        vi.stubEnv('RELAY_MAX_REQUEST_BYTES', '1024');
+        const bigHeaderRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: {
+              ...r.authHeader,
+              'Content-Type': 'application/json',
+              'Content-Length': '4096',
+              'X-Request-ID': `tid-${r.name}-hdrsize`,
+            },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(bigHeaderRes.status).toBe(400);
+        expect(bigHeaderRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-hdrsize`);
+        expect(bigHeaderRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+
+        const bigRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-size` },
+            body: JSON.stringify({ ...r.validBody, pad: 'x'.repeat(2048) }),
+          })
+        );
+        expect(bigRes.status).toBe(400);
+        expect(bigRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-size`);
+        expect(bigRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+        delete process.env.RELAY_MAX_REQUEST_BYTES;
+
+        // 4. Missing required field (400)
+        const missingRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-missing` },
+            body: JSON.stringify(r.missingFieldBody),
+          })
+        );
+        expect(missingRes.status).toBe(400);
+        expect(missingRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-missing`);
+        expect(missingRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+
+        // 5. Quota exceeded (429) — reserve 1 allowed then reject 2nd
+        vi.stubEnv('RELAY_DAILY_LIMIT', '1');
+        vi.stubEnv('RELAY_MONTHLY_LIMIT', '10');
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () =>
+            new Response(
+              JSON.stringify(
+                r.name === 'messages'
+                  ? { id: 'msg-1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } }
+                  : { id: 'ok-1', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], output: [], usage: { prompt_tokens: 1, completion_tokens: 1 } }
+              ),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          )
+        );
+        // First uses the 1-request daily quota (also verifies generated X-Request-ID when header omitted)
+        const okRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json' },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(okRes.status).toBe(200);
+        expect(okRes.headers.get('X-Request-ID')).toMatch(/^trace_/);
+
+        const quotaRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-quota` },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(quotaRes.status).toBe(429);
+        expect(quotaRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-quota`);
+        expect(quotaRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_quota');
+        vi.stubEnv('RELAY_DAILY_LIMIT', '0');
+        vi.stubEnv('RELAY_MONTHLY_LIMIT', '0');
+        installMockKV();
+        __adminConfigCacheForTests.resetClients();
+
+        // 6. Streaming success (200)
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () =>
+            new Response('data: {"id":"s1","choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n', {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream' },
+            })
+          )
+        );
+        const streamRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-stream` },
+            body: JSON.stringify({ ...r.validBody, stream: true }),
+          })
+        );
+        expect(streamRes.status).toBe(200);
+        expect(streamRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-stream`);
+        await streamRes.text();
+
+        // 6.5. Fallback success (200) preserves X-Request-ID
+        await saveCustomProvider({
+          name: `fb_contract_${r.name}`,
+          displayName: `FB Contract ${r.name}`,
+          baseUrl: `https://fb-${r.name}.example.com/v1`,
+          modelPrefixes: r.name === 'messages' ? ['claude-'] : ['gpt-'],
+          headerFormat: 'openai',
+          envKeyField: `FB_CONTRACT_${r.name.toUpperCase()}_KEYS`,
+          tier: 3,
+          isCustom: true,
+        });
+        await setManagedKeys(`fb_contract_${r.name}`, ['sk-fb-contract']);
+        await setFallbackChain(r.name === 'messages' ? 'anthropic' : 'openai', [`fb_contract_${r.name}`]);
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async (input) => {
+            const url = String(input);
+            if (url.includes(`fb-${r.name}.example.com`)) {
+              return new Response(
+                JSON.stringify({
+                  id: 'fb-ok',
+                  choices: [{ index: 0, message: { role: 'assistant', content: 'from-fb' }, finish_reason: 'stop' }],
+                  output: [],
+                  usage: { prompt_tokens: 2, completion_tokens: 2 },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            return new Response('{"error":"primary 502"}', { status: 502, headers: { 'Content-Type': 'application/json' } });
+          })
+        );
+        const fbOkRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-fb` },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(fbOkRes.status).toBe(200);
+        expect(fbOkRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-fb`);
+        expect(fbOkRes.headers.get('X-Relay-Provider')).toBe(`fb_contract_${r.name}`);
+        await setFallbackChain(r.name === 'messages' ? 'anthropic' : 'openai', []);
+        __resetRateLimiterForTests();
+
+        // 7. All providers failed (502)
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () => new Response('{"error":"down"}', { status: 503, headers: { 'Content-Type': 'application/json' } }))
+        );
+        const failRes = await r.post(
+          new NextRequest(r.url, {
+            method: 'POST',
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-502` },
+            body: JSON.stringify(r.validBody),
+          })
+        );
+        expect(failRes.status).toBe(502);
+        expect(failRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-502`);
+        expect(failRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_unavailable');
+        __resetRateLimiterForTests();
+      }
+    });
+  });
+
+  describe('P2-2, P2-3 & P2-5: Bounded surge buckets, post-delivery alert dedup, and 4xx failure streak preservation', () => {
+    it('P2-2 bounds tracked surge providers and prunes expired provider keys', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-31T07:00:00Z'));
+
+      for (let i = 0; i < MAX_TRACKED_SURGE_PROVIDERS + 25; i++) {
+        recordFailoverSaved({
+          model: 'gpt-6-luna',
+          fromProvider: `prov_${i}`,
+          toProvider: 'backup',
+        });
+      }
+      expect(getFailoverSurgeTrackedCountForTests()).toBeLessThanOrEqual(MAX_TRACKED_SURGE_PROVIDERS);
+
+      // Advance beyond 5m window -> pruning deletes all stale provider entries
+      vi.advanceTimersByTime(6 * 60_000);
+      pruneExpiredFailoverSurgeWindows();
+      expect(getFailoverSurgeTrackedCountForTests()).toBe(0);
+    });
+
+    it('P2-3 does not poison alert dedup when webhooks are missing/disabled or delivery fails, and deduplicates only after success', async () => {
+      // 1. No webhooks configured -> returns [] and does NOT suppress future alert once webhook is added
+      const noHookRes = await sendCircuitBreakerAlert({
+        provider: 'openai',
+        consecutiveFailures: 5,
+        threshold: 5,
+        cooldownMs: 120_000,
+        statusCode: 502,
+      });
+      expect(noHookRes).toEqual([]);
+
+      // 2. Add enabled Feishu webhook, first delivery fails (500) -> does NOT poison dedup
+      await saveWebhookSettings({
+        webhooks: [
+          {
+            id: 'wh-feishu-retry',
+            name: 'Ops Feishu',
+            url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-retry',
+            platform: 'feishu',
+            enabled: true,
+            createdAt: '2026-12-31T00:00:00.000Z',
+            updatedAt: '2026-12-31T00:00:00.000Z',
+          },
+        ],
+        alertThresholds: [],
+        reportTime: '21:00',
+        reportTimezone: 'Asia/Shanghai',
+      });
+
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response('feishu down', { status: 500 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ code: 0 }), { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const failedDelivery = await sendCircuitBreakerAlert({
+        provider: 'openai',
+        consecutiveFailures: 5,
+        threshold: 5,
+        cooldownMs: 120_000,
+        statusCode: 502,
+      });
+      expect(failedDelivery).toHaveLength(1);
+      expect(failedDelivery[0].success).toBe(false);
+
+      // 3. Retry after transient failure succeeds -> commits 15m dedup
+      const okDelivery = await sendCircuitBreakerAlert({
+        provider: 'openai',
+        consecutiveFailures: 6,
+        threshold: 5,
+        cooldownMs: 120_000,
+        statusCode: 502,
+      });
+      expect(okDelivery).toHaveLength(1);
+      expect(okDelivery[0].success).toBe(true);
+
+      // 4. Subsequent call within 15m IS deduplicated
+      const suppressed = await sendCircuitBreakerAlert({
+        provider: 'openai',
+        consecutiveFailures: 7,
+        threshold: 5,
+        cooldownMs: 120_000,
+        statusCode: 502,
+      });
+      expect(suppressed).toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('P2-5 preserves consecutive 5xx/429 failure count across passthrough 400/404 responses', async () => {
+      await setManagedKeys('openai', ['sk-openai-4xx']);
+
+      let callCount = 0;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        callCount += 1;
+        // Calls 1..4: 502; Call 5: 404 (must NOT reset streak!); Call 6: 502 -> trips circuit!
+        if (callCount === 5) {
+          return new Response(JSON.stringify({ error: { message: 'model not found' } }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ error: { message: 'bad gateway' } }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      for (let i = 0; i < 4; i++) {
+        await expect(
+          relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: `f-${i}` }] })
+        ).rejects.toMatchObject({ status: 502 });
+      }
+      expect(getCircuitStatus('openai')).toMatchObject({ state: 'closed', consecutiveFailures: 4 });
+
+      // 404 passes through without resetting consecutiveFailures!
+      const notFoundRes = await relayRequest({
+        model: 'gpt-6-luna',
+        messages: [{ role: 'user', content: 'missing-model' }],
+      });
+      expect(notFoundRes.response.status).toBe(404);
+      expect(getCircuitStatus('openai')).toMatchObject({ state: 'closed', consecutiveFailures: 4 });
+
+      // 5th 502 trips the circuit immediately!
+      await expect(
+        relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'f-5' }] })
+      ).rejects.toMatchObject({ status: 502 });
+      expect(getCircuitStatus('openai')).toMatchObject({ state: 'open', consecutiveFailures: 5 });
+    });
+  });
+
+  describe('Cross-repo error category contract (X-Relay-Error-Category & error.category)', () => {
+    it('classifies upstream_auth, upstream_quota, upstream_invalid_request, and relay_unavailable accurately', async () => {
+      vi.stubEnv('RELAY_API_KEY', 'relay-cat-key');
+      vi.stubEnv('RELAY_DAILY_LIMIT', '0');
+      vi.stubEnv('RELAY_MONTHLY_LIMIT', '0');
+      const { POST: chatPOST } = await import('@/app/v1/chat/completions/route');
+
+      // CORS middleware exposes X-Relay-Error-Category
+      const corsRes = middleware(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'OPTIONS',
+          headers: { Origin: 'https://teacher.example.com' },
+        })
+      );
+      expect(corsRes.headers.get('Access-Control-Expose-Headers')).toContain(RELAY_ERROR_CATEGORY_HEADER);
+
+      // 1. Upstream 401 (with unconfigured fallback) -> 502 + upstream_auth (NOT relay_unavailable!)
+      await setManagedKeys('openai', ['sk-openai-bad-401']);
+      await setFallbackChain('openai', ['deepseek']); // deepseek has no keys -> config skip
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('{"error":{"message":"invalid api key"}}', { status: 401 }))
+      );
+      const authErrRes = await chatPOST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }),
+        })
+      );
+      expect(authErrRes.status).toBe(502);
+      expect(authErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_auth');
+      expect((await authErrRes.json()).error.category).toBe('upstream_auth');
+
+      // 2. Upstream 402 / 429 quota exhaustion -> 502 + upstream_quota
+      __resetKeyPoolsForTests();
+      __resetRateLimiterForTests();
+      await setManagedKeys('openai', ['sk-openai-empty-402']);
+      await setFallbackChain('openai', []);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('{"error":{"message":"insufficient_quota"}}', { status: 402 }))
+      );
+      const quotaErrRes = await chatPOST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }),
+        })
+      );
+      expect(quotaErrRes.status).toBe(502);
+      expect(quotaErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_quota');
+      expect((await quotaErrRes.json()).error.category).toBe('upstream_quota');
+
+      // 3. Upstream 404 model not found passthrough -> 404 + upstream_invalid_request header
+      __resetKeyPoolsForTests();
+      __resetRateLimiterForTests();
+      await setManagedKeys('openai', ['sk-openai-ok']);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('{"error":{"message":"model_not_found"}}', { status: 404 }))
+      );
+      const notFoundRes = await chatPOST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-6-nonexistent', messages: [{ role: 'user', content: 'hi' }] }),
+        })
+      );
+      expect(notFoundRes.status).toBe(404);
+      expect(notFoundRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_invalid_request');
+
+      // 4. Upstream 503 outage -> 502 + relay_unavailable (eligible for Teacher CPA direct escape hatch!)
+      __resetKeyPoolsForTests();
+      __resetRateLimiterForTests();
+      await setManagedKeys('openai', ['sk-openai-503']);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('{"error":{"message":"service unavailable"}}', { status: 503 }))
+      );
+      const outageRes = await chatPOST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }),
+        })
+      );
+      expect(outageRes.status).toBe(502);
+      expect(outageRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_unavailable');
+      expect((await outageRes.json()).error.category).toBe('relay_unavailable');
     });
   });
 });

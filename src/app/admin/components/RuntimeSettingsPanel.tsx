@@ -471,7 +471,7 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
 
             <div>
               <label style={labelStyle}>
-                {isZh ? '请求体大小上限 (bytes，0=不限)' : 'Max Request Body (bytes, 0=off)'}
+                {isZh ? '请求体软上限 (UTF-8 bytes，0=关软限/保留100MiB硬顶)' : 'Max Request Body Soft Cap (UTF-8 bytes, 0=100MiB hard cap)'}
               </label>
               <input
                 type="number"
@@ -480,11 +480,16 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
                 placeholder={defaults ? `${isZh ? '默认' : 'Default'}: ${defaults.maxRequestBytes}` : '10485760'}
                 style={inputStyle}
               />
+              <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '0.25rem', lineHeight: 1.35 }}>
+                {isZh
+                  ? '完整 JSON UTF-8 字节（base64 图片膨胀约 33%）；Vercel 平台固定 ~4.5MiB，≥8MiB 大图请用 VPS/Node。'
+                  : 'Full JSON UTF-8 bytes (base64 expands ~33%). Vercel enforces ~4.5MiB at platform edge; use VPS/Node for >=8MiB payloads.'}
+              </div>
             </div>
 
             <div>
               <label style={labelStyle}>
-                {isZh ? '单张内联图片上限 (bytes，0=不限)' : 'Max Inline Image (bytes, 0=off)'}
+                {isZh ? '单张内联图片上限 (解码后 bytes，0=不限)' : 'Max Inline Image (decoded bytes, 0=off)'}
               </label>
               <input
                 type="number"
@@ -493,6 +498,11 @@ export default function RuntimeSettingsPanel({ apiKey, lang }: Props) {
                 placeholder={defaults ? `${isZh ? '默认' : 'Default'}: ${defaults.maxInlineImageBytes}` : '1048576'}
                 style={inputStyle}
               />
+              <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '0.25rem', lineHeight: 1.35 }}>
+                {isZh
+                  ? '按解码后原图大小校验（仅 Node/VPS/Vercel 生效；Cloudflare Workers 为控 CPU 仅校验总请求体上限）。'
+                  : 'Validated on decoded image size (Node/VPS/Vercel only; Cloudflare Workers skips per-image scan and enforces total maxRequestBytes).'}
+              </div>
             </div>
 
             <div>

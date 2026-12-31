@@ -36,9 +36,24 @@ const MAX_RECENT_EVENTS = 20;
 
 const DEFAULT_FAILOVER_SURGE_THRESHOLD = 5;
 const DEFAULT_FAILOVER_SURGE_WINDOW_MS = 5 * 60_000; // 5 minutes
+const DEFAULT_SURGE_BUCKET_MS = 10_000; // 10s fixed buckets (<= 30 buckets per 5m window)
+export const MAX_TRACKED_SURGE_PROVIDERS = 256;
+export const MAX_SURGE_COUNT_PER_PROVIDER = 10_000;
 
-const failoverSurgeWindows: Map<string, number[]> = ((globalThis as any).__aiRelayFailoverSurgeWindows ??=
-  new Map<string, number[]>());
+interface SurgeBucketWindow {
+  buckets: Map<number, number>; // bucketIndex -> count
+  lastSeenAt: number;
+}
+
+/**
+ * In-memory per-instance (`globalThis`) fixed-bucket failover surge tracker.
+ * Scoped to a single Node process / Worker isolate (consistent with in-memory
+ * circuit breakers and cooldowns). Bounded to `MAX_TRACKED_SURGE_PROVIDERS`
+ * entries and fixed 10s buckets so high-QPS traffic never allocates unbounded
+ * per-event timestamp arrays, and stale provider keys are pruned automatically.
+ */
+const failoverSurgeWindows: Map<string, SurgeBucketWindow> = ((globalThis as any).__aiRelayFailoverSurgeBuckets ??=
+  new Map<string, SurgeBucketWindow>());
 
 function getFailoverSurgeThreshold(): number {
   const raw = process.env.RELAY_FAILOVER_SURGE_THRESHOLD;
@@ -56,6 +71,35 @@ function getFailoverSurgeWindowMs(): number {
   return Math.floor(parsed);
 }
 
+function getBucketMs(windowMs: number): number {
+  return Math.min(DEFAULT_SURGE_BUCKET_MS, Math.max(1_000, Math.floor(windowMs / 10)));
+}
+
+/**
+ * Prune expired buckets across tracked providers and remove providers whose
+ * sliding window is now empty.
+ */
+export function pruneExpiredFailoverSurgeWindows(now = Date.now()): void {
+  const windowMs = getFailoverSurgeWindowMs();
+  const bucketMs = getBucketMs(windowMs);
+  const cutoffBucket = Math.floor((now - windowMs) / bucketMs);
+
+  for (const [provider, entry] of failoverSurgeWindows.entries()) {
+    if (now - entry.lastSeenAt > windowMs) {
+      failoverSurgeWindows.delete(provider);
+      continue;
+    }
+    for (const bucketIdx of entry.buckets.keys()) {
+      if (bucketIdx < cutoffBucket) {
+        entry.buckets.delete(bucketIdx);
+      }
+    }
+    if (entry.buckets.size === 0) {
+      failoverSurgeWindows.delete(provider);
+    }
+  }
+}
+
 function trackFailoverSurge(fromProvider: string, now = Date.now()): {
   triggered: boolean;
   count: number;
@@ -69,18 +113,50 @@ function trackFailoverSurge(fromProvider: string, now = Date.now()): {
     return { triggered: false, count: 0, threshold: 0, windowMinutes };
   }
 
-  const cutoff = now - windowMs;
-  const existing = failoverSurgeWindows.get(fromProvider) || [];
-  const next = existing.filter((ts) => ts >= cutoff);
-  next.push(now);
-  failoverSurgeWindows.set(fromProvider, next);
+  pruneExpiredFailoverSurgeWindows(now);
+
+  // Enforce bounded provider map size via oldest-lastSeenAt eviction
+  if (!failoverSurgeWindows.has(fromProvider) && failoverSurgeWindows.size >= MAX_TRACKED_SURGE_PROVIDERS) {
+    let oldestKey: string | null = null;
+    let oldestTs = Infinity;
+    for (const [k, v] of failoverSurgeWindows.entries()) {
+      if (v.lastSeenAt < oldestTs) {
+        oldestTs = v.lastSeenAt;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey !== null) {
+      failoverSurgeWindows.delete(oldestKey);
+    }
+  }
+
+  const bucketMs = getBucketMs(windowMs);
+  const currentBucket = Math.floor(now / bucketMs);
+  let entry = failoverSurgeWindows.get(fromProvider);
+  if (!entry) {
+    entry = { buckets: new Map<number, number>(), lastSeenAt: now };
+    failoverSurgeWindows.set(fromProvider, entry);
+  }
+
+  const prevInBucket = entry.buckets.get(currentBucket) ?? 0;
+  entry.buckets.set(currentBucket, Math.min(MAX_SURGE_COUNT_PER_PROVIDER, prevInBucket + 1));
+  entry.lastSeenAt = now;
+
+  let total = 0;
+  for (const c of entry.buckets.values()) {
+    total = Math.min(MAX_SURGE_COUNT_PER_PROVIDER, total + c);
+  }
 
   return {
-    triggered: next.length >= threshold,
-    count: next.length,
+    triggered: total >= threshold,
+    count: total,
     threshold,
     windowMinutes,
   };
+}
+
+export function getFailoverSurgeTrackedCountForTests(): number {
+  return failoverSurgeWindows.size;
 }
 
 export function __resetFailoverSurgeForTests(): void {

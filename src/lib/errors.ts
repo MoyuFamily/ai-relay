@@ -16,36 +16,77 @@ export type ErrorType =
   | 'client_closed_request'; // 499 — client disconnected before response
 
 /**
+ * Machine-readable error category exposed via `X-Relay-Error-Category` header
+ * and `error.category` JSON field so downstream clients (e.g. Teacher Plan C)
+ * can cleanly distinguish genuine relay infrastructure outages from upstream
+ * credential, quota, or request-validation errors.
+ *
+ * Client escape-hatch rule: ONLY treat `relay_unavailable` (or network/transport
+ * failures without a relay response) as eligible for direct-connect bypass.
+ */
+export type RelayErrorCategory =
+  | 'upstream_auth'            // Upstream rejected credentials (401/403 non-quota)
+  | 'upstream_quota'           // Upstream balance/quota/rate-limit exhausted (402/429/403-quota)
+  | 'upstream_invalid_request' // Invalid request / unknown model / disabled provider / 400/404/422
+  | 'relay_auth'               // Client's relay API key rejected (401)
+  | 'relay_quota'              // Relay's own daily/monthly quota exceeded (429)
+  | 'relay_unavailable';       // Genuine relay or upstream 5xx/504/network/circuit/unconfigured outage
+
+export const RELAY_ERROR_CATEGORY_HEADER = 'X-Relay-Error-Category';
+
+/**
+ * Classify an HTTP status code passed straight through from an upstream provider.
+ */
+export function classifyUpstreamHttpStatus(status: number): RelayErrorCategory {
+  if (status === 401 || status === 403) return 'upstream_auth';
+  if (status === 402 || status === 429) return 'upstream_quota';
+  if (status >= 400 && status < 500) return 'upstream_invalid_request';
+  return 'relay_unavailable';
+}
+
+/**
  * Standardized relay error.
- * toResponse() returns an OpenAI-compatible JSON error body.
+ * toResponse() returns an OpenAI-compatible JSON error body and sets
+ * `X-Relay-Error-Category` when a category is attached.
  */
 export class RelayError extends Error {
   public readonly type: ErrorType;
   public readonly status: number;
+  public readonly category?: RelayErrorCategory;
 
   constructor(
     message: string,
     type: ErrorType = 'server_error',
-    status: number = 500
+    status: number = 500,
+    category?: RelayErrorCategory
   ) {
     super(message);
     this.name = 'RelayError';
     this.type = type;
     this.status = status;
+    this.category = category;
   }
 
-  toResponse(): Response {
+  toResponse(traceId?: string): Response {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (traceId) {
+      headers['X-Request-ID'] = traceId;
+    }
+    if (this.category) {
+      headers[RELAY_ERROR_CATEGORY_HEADER] = this.category;
+    }
     return new Response(
       JSON.stringify({
         error: {
           message: this.message,
           type: this.type,
           code: this.status,
+          ...(this.category ? { category: this.category } : {}),
         },
       }),
       {
         status: this.status,
-        headers: { 'Content-Type': 'application/json' },
+        headers,
       }
     );
   }

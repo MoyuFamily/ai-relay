@@ -10,10 +10,10 @@
 // ============================================================
 
 import { NextRequest } from 'next/server';
-import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader } from '@/lib/relay';
+import { validateAuth, relayRequest, validateBase64ImageSizes, validateRequestSize, validateContentLengthHeader, readRequestTextWithLimit } from '@/lib/relay';
 import { collectPassthroughHeaders } from '@/lib/relay/passthrough';
 import { mapAnthropicStopReasonToOpenAI, transformAnthropicMessageToOpenAIChat } from '@/lib/relay/transform';
-import { RelayError } from '@/lib/errors';
+import { RelayError, RELAY_ERROR_CATEGORY_HEADER, classifyUpstreamHttpStatus, type RelayErrorCategory } from '@/lib/errors';
 import { createUsageEvent, getBatchRecorder, type UsageStorage } from '@/lib/usage';
 import { createUsageStorage } from '@/lib/usage/factory';
 import { recordRequestLog } from '@/lib/observability/request-logs';
@@ -442,142 +442,160 @@ function estimatePromptTokens(body: { messages?: Array<{ content?: string | Arra
  * OpenAI-compatible chat completions endpoint.
  * Routes requests to the appropriate upstream provider based on model prefix.
  */
+function buildChatErrorResponse(
+  status: number,
+  message: string,
+  type: string,
+  traceId: string,
+  category: RelayErrorCategory,
+  extraHeaders?: Record<string, string>
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message,
+        type,
+        code: status,
+        category,
+      },
+    }),
+    {
+      status,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Request-ID': traceId,
+        [RELAY_ERROR_CATEGORY_HEADER]: category,
+        ...extraHeaders,
+      },
+    }
+  );
+}
+
 export async function POST(request: NextRequest) {
-  const traceId = request.headers.get('x-request-id') || `trace_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const incomingTraceId = request.headers.get('x-request-id')?.trim();
+  const traceId = incomingTraceId || `trace_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const routeStartTime = Date.now();
   let requestedModel: string | undefined;
   // 1. Validate authentication first so unauthenticated 401s never touch storage or buffer body
   if (!(await validateAuth(request))) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Invalid API key. Provide a valid key in the Authorization header.',
-          type: 'authentication_error',
-          code: 401,
-        },
-      }),
-      { status: 401, headers: { 'Content-Type': 'application/json' } }
+    return buildChatErrorResponse(
+      401,
+      'Invalid API key. Provide a valid key in the Authorization header.',
+      'authentication_error',
+      traceId,
+      'relay_auth'
     );
   }
 
-  // 1.5. Cheap O(1) Content-Length pre-check before buffering request body
+  // 1.5. Warm RuntimeSettings (cache hit when warm) then run O(1) Content-Length pre-check
+  await getRuntimeSettings().catch(() => {});
   const headerSizeCheck = validateContentLengthHeader(request.headers);
   if (!headerSizeCheck.valid) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: headerSizeCheck.error,
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json', 'X-Request-ID': traceId } }
+    return buildChatErrorResponse(
+      400,
+      headerSizeCheck.error || 'Request body too large.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
-  // 2. Initialize usage storage & warm runtime settings in parallel with reading request body
+  // 2. Initialize usage storage in parallel with bounded streaming body read (exact UTF-8 bytes)
   const onCloudflare = isCloudflareSync();
   const [usageStorage, rawBodyResult] = await Promise.all([
     createUsageStorage(),
-    request.text().then(
-      (text) => ({ ok: true as const, text }),
-      () => ({ ok: false as const, text: '' })
-    ),
-    getRuntimeSettings().catch(() => {}),
+    readRequestTextWithLimit(request),
   ]);
   if (!onCloudflare) {
     batchRecorder.setStorage(usageStorage as any);
   }
 
+  if (!rawBodyResult.ok) {
+    if (rawBodyResult.reason === 'too_large') {
+      return buildChatErrorResponse(
+        400,
+        rawBodyResult.error,
+        'invalid_request_error',
+        traceId,
+        'upstream_invalid_request'
+      );
+    }
+    return buildChatErrorResponse(
+      400,
+      'Invalid JSON in request body.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
+    );
+  }
+
   let body;
-  let rawBody: string | undefined;
+  const rawBody: string = rawBodyResult.text;
   try {
-    if (!rawBodyResult.ok) throw new Error('Failed to read body');
-    rawBody = rawBodyResult.text;
     body = JSON.parse(rawBody);
     requestedModel = body?.model;
   } catch {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Invalid JSON in request body.',
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    return buildChatErrorResponse(
+      400,
+      'Invalid JSON in request body.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   // Guard against oversized inline payloads (abuse / accidental huge images).
-  // Always enforce the O(1) total request-size cap first (4.5MB on Vercel, 10MB
-  // elsewhere) to catch chunked bodies without Content-Length. Off Cloudflare,
-  // also run the precise per-image base64 scan (configurable via maxInlineImageBytes,
-  // default 1MB; too expensive for CF's 10ms CPU).
-  const totalSizeCheck = validateRequestSize(rawBody?.length ?? 0);
+  // Always enforce the exact UTF-8 total request-size cap first (4.5 MiB on Vercel,
+  // 10 MiB default elsewhere, 100 MiB un-disableable hard cap). Off Cloudflare,
+  // also run the per-image decoded base64 scan (configurable via maxInlineImageBytes,
+  // default 1 MiB; skipped on CF Workers to stay within the ~10ms CPU budget).
+  const totalSizeCheck = validateRequestSize(rawBodyResult.byteLength);
   const sizeCheck = !totalSizeCheck.valid
     ? totalSizeCheck
     : onCloudflare
       ? totalSizeCheck
       : validateBase64ImageSizes(body);
   if (!sizeCheck.valid) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: sizeCheck.error,
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    return buildChatErrorResponse(
+      400,
+      sizeCheck.error || 'Request payload exceeds size limit.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   // 3. Validate required fields
   if (!body.model) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Missing required field: model.',
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    return buildChatErrorResponse(
+      400,
+      'Missing required field: model.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   if (!body.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Missing or empty required field: messages.',
-          type: 'invalid_request_error',
-          code: 400,
-        },
-      }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    return buildChatErrorResponse(
+      400,
+      'Missing or empty required field: messages.',
+      'invalid_request_error',
+      traceId,
+      'upstream_invalid_request'
     );
   }
 
   // 3.5. Check rate limits (quota)
   const quota = await usageStorage.checkQuota(true);
   if (!quota.allowed) {
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: `Rate limit exceeded. Daily: ${quota.dailyUsed}/${quota.dailyLimit}, Monthly: ${quota.monthlyUsed}/${quota.monthlyLimit}. Retry after ${quota.retryAfter}s.`,
-          type: 'rate_limit_error',
-          code: 429,
-        },
-      }),
-      {
-        status: 429,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': String(quota.retryAfter || 60),
-        },
-      }
+    return buildChatErrorResponse(
+      429,
+      `Rate limit exceeded. Daily: ${quota.dailyUsed}/${quota.dailyLimit}, Monthly: ${quota.monthlyUsed}/${quota.monthlyLimit}. Retry after ${quota.retryAfter}s.`,
+      'rate_limit_error',
+      traceId,
+      'relay_quota',
+      { 'Retry-After': String(quota.retryAfter || 60) }
     );
   }
 
@@ -784,14 +802,19 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const responseHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Relay-Provider': provider.name,
+        'X-Relay-Key': apiKey.hash,
+        'X-Request-ID': traceId,
+      };
+      if (!response.ok) {
+        responseHeaders[RELAY_ERROR_CATEGORY_HEADER] = classifyUpstreamHttpStatus(response.status);
+      }
+
       return new Response(responseBody, {
         status: response.status,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Relay-Provider': provider.name,
-          'X-Relay-Key': apiKey.hash,
-          'X-Request-ID': traceId,
-        },
+        headers: responseHeaders,
       });
     }
   } catch (error) {
@@ -810,9 +833,7 @@ export async function POST(request: NextRequest) {
           errorMessage: error.message,
         })
       );
-      const res = error.toResponse();
-      res.headers.set('X-Request-ID', traceId);
-      return res;
+      return error.toResponse(traceId);
     }
 
     console.error('Relay error:', error);
@@ -829,15 +850,6 @@ export async function POST(request: NextRequest) {
         errorMessage: error instanceof Error ? error.message : String(error),
       })
     );
-    return new Response(
-      JSON.stringify({
-        error: {
-          message: 'Internal relay error.',
-          type: 'server_error',
-          code: 500,
-        },
-      }),
-      { status: 500, headers: { 'Content-Type': 'application/json', 'X-Request-ID': traceId } }
-    );
+    return buildChatErrorResponse(500, 'Internal relay error.', 'server_error', traceId, 'relay_unavailable');
   }
 }
