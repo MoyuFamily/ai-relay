@@ -813,13 +813,17 @@ export async function relayRequest(
     });
   }
 
-  // All providers failed — report every error and preserve stable error category
+  // All providers failed — report every error and preserve stable error category.
+  // Return 503 Service Unavailable for `relay_unavailable` (instead of 502 Bad Gateway)
+  // so edge proxies such as Cloudflare Edge/Tunnel do not intercept origin 502 responses
+  // and strip `X-Relay-Error-Category`, `X-Request-ID`, and JSON `error.category`.
   const detail = errors.map(e => `${e.provider}: ${e.error}`).join('; ');
   const finalCategory = aggregateFallbackErrorCategory(errors);
+  const status = finalCategory === 'relay_unavailable' ? 503 : 502;
   throw new RelayError(
     `All providers failed — ${detail}`,
     'server_error',
-    502,
+    status,
     finalCategory
   );
 }

@@ -819,7 +819,7 @@ describe('Phase 0 Teacher relay resilience', () => {
           model: 'gpt-5.6-luna',
           messages: [{ role: 'user', content: 'same model loop guard' }],
         })
-      ).rejects.toMatchObject({ status: 502 });
+      ).rejects.toMatchObject({ status: 503, category: 'relay_unavailable' });
 
       // openai called ONLY ONCE (at primary), never repeated at hop 4
       expect(calls.filter((c) => c.url.includes('api.openai.com'))).toHaveLength(1);
@@ -913,7 +913,7 @@ describe('Phase 0 Teacher relay resilience', () => {
 
       await expect(
         relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'mapped primary dedup' }] })
-      ).rejects.toMatchObject({ status: 502 });
+      ).rejects.toMatchObject({ status: 503, category: 'relay_unavailable' });
 
       expect(calls.filter((c) => c.url.includes('api.openai.com'))).toHaveLength(1);
     });
@@ -1344,7 +1344,7 @@ describe('Phase 0 Teacher relay resilience', () => {
   });
 
   describe('P1-5: X-Request-ID & X-Relay-Error-Category response header contracts across all three /v1/* routes', () => {
-    it('sets X-Request-ID on every early error, quota error, success, stream, fallback, and 502 across chat, responses, and messages', async () => {
+    it('sets X-Request-ID on every early error, quota error, success, stream, fallback, and 503 across chat, responses, and messages', async () => {
       vi.stubEnv('RELAY_API_KEY', 'relay-contract-key');
       vi.stubEnv('OPENAI_KEYS', 'sk-openai-contract');
       vi.stubEnv('CLAUDE_KEYS', 'sk-claude-contract');
@@ -1563,7 +1563,7 @@ describe('Phase 0 Teacher relay resilience', () => {
         await setFallbackChain(r.name === 'messages' ? 'anthropic' : 'openai', []);
         __resetRateLimiterForTests();
 
-        // 7. All providers failed (502)
+        // 7. All providers failed (503 for relay_unavailable so Cloudflare Edge preserves contract headers & JSON body)
         vi.stubGlobal(
           'fetch',
           vi.fn(async () => new Response('{"error":"down"}', { status: 503, headers: { 'Content-Type': 'application/json' } }))
@@ -1571,13 +1571,14 @@ describe('Phase 0 Teacher relay resilience', () => {
         const failRes = await r.post(
           new NextRequest(r.url, {
             method: 'POST',
-            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-502` },
+            headers: { ...r.authHeader, 'Content-Type': 'application/json', 'X-Request-ID': `tid-${r.name}-503` },
             body: JSON.stringify(r.validBody),
           })
         );
-        expect(failRes.status).toBe(502);
-        expect(failRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-502`);
+        expect(failRes.status).toBe(503);
+        expect(failRes.headers.get('X-Request-ID')).toBe(`tid-${r.name}-503`);
         expect(failRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_unavailable');
+        expect((await failRes.json()).error.category).toBe('relay_unavailable');
         __resetRateLimiterForTests();
       }
     });
@@ -1693,7 +1694,7 @@ describe('Phase 0 Teacher relay resilience', () => {
       for (let i = 0; i < 4; i++) {
         await expect(
           relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: `f-${i}` }] })
-        ).rejects.toMatchObject({ status: 502 });
+        ).rejects.toMatchObject({ status: 503, category: 'relay_unavailable' });
       }
       expect(getCircuitStatus('openai')).toMatchObject({ state: 'closed', consecutiveFailures: 4 });
 
@@ -1708,7 +1709,7 @@ describe('Phase 0 Teacher relay resilience', () => {
       // 5th 502 trips the circuit immediately!
       await expect(
         relayRequest({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'f-5' }] })
-      ).rejects.toMatchObject({ status: 502 });
+      ).rejects.toMatchObject({ status: 503, category: 'relay_unavailable' });
       expect(getCircuitStatus('openai')).toMatchObject({ state: 'open', consecutiveFailures: 5 });
     });
   });
@@ -1746,6 +1747,26 @@ describe('Phase 0 Teacher relay resilience', () => {
       expect(authErrRes.status).toBe(502);
       expect(authErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_auth');
       expect((await authErrRes.json()).error.category).toBe('upstream_auth');
+
+      // 1b. Upstream 403 non-quota -> remains 502 + upstream_auth (NOT rewritten to 503/relay_unavailable)
+      __resetKeyPoolsForTests();
+      __resetRateLimiterForTests();
+      await setManagedKeys('openai', ['sk-openai-bad-403']);
+      await setFallbackChain('openai', []);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('{"error":{"message":"forbidden model"}}', { status: 403 }))
+      );
+      const forbiddenErrRes = await chatPOST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }),
+        })
+      );
+      expect(forbiddenErrRes.status).toBe(502);
+      expect(forbiddenErrRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('upstream_auth');
+      expect((await forbiddenErrRes.json()).error.category).toBe('upstream_auth');
 
       // 2. Upstream 402 / 429 quota exhaustion -> 502 + upstream_quota
       __resetKeyPoolsForTests();
@@ -1788,7 +1809,7 @@ describe('Phase 0 Teacher relay resilience', () => {
         error: { message: 'model_not_found', category: 'upstream_invalid_request' },
       });
 
-      // 4. Upstream 503 outage -> 502 + relay_unavailable (eligible for Teacher CPA direct escape hatch!)
+      // 4. Upstream 503 outage -> 503 + relay_unavailable (eligible for Teacher CPA direct escape hatch!)
       __resetKeyPoolsForTests();
       __resetRateLimiterForTests();
       await setManagedKeys('openai', ['sk-openai-503']);
@@ -1799,13 +1820,35 @@ describe('Phase 0 Teacher relay resilience', () => {
       const outageRes = await chatPOST(
         new NextRequest('http://localhost/v1/chat/completions', {
           method: 'POST',
-          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json' },
+          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json', 'X-Request-ID': 'tid-outage-503' },
           body: JSON.stringify({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }),
         })
       );
-      expect(outageRes.status).toBe(502);
+      expect(outageRes.status).toBe(503);
+      expect(outageRes.headers.get('X-Request-ID')).toBe('tid-outage-503');
       expect(outageRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_unavailable');
-      expect((await outageRes.json()).error.category).toBe('relay_unavailable');
+      const outageBody = await outageRes.json();
+      expect(outageBody.error.code).toBe(503);
+      expect(outageBody.error.category).toBe('relay_unavailable');
+
+      // 5. Zero-key provider (unconfigured channel) -> 503 + relay_unavailable (avoids CF Edge 502 rewrite)
+      __resetKeyPoolsForTests();
+      __resetRateLimiterForTests();
+      await setManagedKeys('openai', []);
+      await setFallbackChain('openai', []);
+      const zeroKeyRes = await chatPOST(
+        new NextRequest('http://localhost/v1/chat/completions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer relay-cat-key', 'Content-Type': 'application/json', 'X-Request-ID': 'tid-zerokey-503' },
+          body: JSON.stringify({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }),
+        })
+      );
+      expect(zeroKeyRes.status).toBe(503);
+      expect(zeroKeyRes.headers.get('X-Request-ID')).toBe('tid-zerokey-503');
+      expect(zeroKeyRes.headers.get(RELAY_ERROR_CATEGORY_HEADER)).toBe('relay_unavailable');
+      const zeroKeyBody = await zeroKeyRes.json();
+      expect(zeroKeyBody.error.code).toBe(503);
+      expect(zeroKeyBody.error.category).toBe('relay_unavailable');
     });
 
     it('P1-2 normalizes upstream non-2xx JSON and non-JSON error bodies across /v1/chat/completions, /v1/responses, and /v1/messages so header === error.category', async () => {
