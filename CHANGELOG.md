@@ -8,6 +8,21 @@
 
 （暂无）
 
+## [3.6.0] - 2027-01-02
+
+### Added
+
+- **可热更新的单图内联大小上限与流式请求体有界读取（#126）**：新增 `maxInlineImageBytes` 运行时设置（优先级：Admin 运行时设置 > `RELAY_MAX_INLINE_IMAGE_BYTES` > 默认 `1 MiB`，上限 `50 MiB`，`0` 禁用单图限制；Cloudflare Workers 跳过单图扫描仅保留总请求体上限），并新增流式按块增量读取 `readRequestTextWithLimit()`（精确 UTF-8 字节计数、超限立即取消流、不可关闭的 `100 MiB` 硬上限）与后台配置冲突提示。
+- **同服务商模型降级与 `modelMapping` 优先回退（#126）**：`resolveFallbackModel()` 优先匹配 `provider.modelMapping` 与声明模型列表，回退去重与环检测升级为 `(provider, normalizedEffectiveModel)` 状态键（最大 8 跳），原生支持同服务商降级链路与映射等价去重。
+- **5xx/超时熔断器租约防护与去重告警（#126）**：为半开探测引入单调递增值租约令牌（`probeToken`），防止超时迟到的旧探测误释放或覆盖后续探测与恢复状态；请求级 `4xx` 透传不再重置连续 `5xx`/`429` 计数；新增有界 10 秒故障转移激增追踪与 15 分钟送达后去重 Webhook 告警。
+- **统一响应追踪与错误分类契约（#126）**：所有 `/v1/{chat/completions,messages,responses}` 响应统一携带 `X-Request-ID`，上游非 2xx 透传响应经标准化后返回一致的 `X-Relay-Error-Category` 响应头与 JSON `error.category`（`upstream_auth` / `upstream_quota` / `upstream_invalid_request` / `relay_auth` / `relay_quota` / `relay_unavailable`）。
+- **严格的 `evomap-gpt-*` 视觉能力推断（#126）**：仅对显式确认的 `evomap-`/`evomap_` 前缀及原生 OpenAI 视觉模型推断支持视觉，并排除 `-text` / `-text-only` 纯文本模型。
+
+### Fixed
+
+- **全渠道 `relay_unavailable` 改返回 HTTP `503`（#127）**：避免 Cloudflare Tunnel / Edge 拦截并改写源站 `502` 响应、剥离 `X-Relay-Error-Category` / `X-Request-ID` 与 JSON `error.category`；非 `relay_unavailable` 分类维持既有 `502` 语义。
+- **非 OpenAI 上游自动剥离 `service_tier` 并禁用 raw 透传旁路（#128）**：新增 `supportsUpstreamServiceTier()`，为内置 OpenAI、官方 OpenAI 域名、`evomap_ai` 与原生 Anthropic `/v1/messages` 保留 `service_tier`，对其他非 OpenAI 上游（如 `prod_adaptionlabs_ai`、DeepSeek、Google、Xiaomi、OpenRouter 等）在不修改原始请求对象的前提下自动剥离 `service_tier` 并禁用 `rawPayload` 直通，避免多跳回退互相污染。
+
 ## [3.5.1] - 2026-12-18
 
 ### Fixed
