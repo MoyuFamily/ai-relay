@@ -1,5 +1,5 @@
 export { validateAuth, getRelayApiKeys, requireAuth, generateTempKey, validateTempKey, constantTimeEqual, constantTimeIncludes } from './auth';
-export { relayRequest, isRawForwardEligible, getDefaultUpstreamTimeoutMs, type GeminiNativeRelayRequest } from './relay';
+export { relayRequest, isRawForwardEligible, supportsUpstreamServiceTier, getDefaultUpstreamTimeoutMs, type GeminiNativeRelayRequest } from './relay';
 export {
   parseGeminiModelAction,
   transformGeminiToOpenAI,

@@ -10,7 +10,9 @@
 // silently ship a wrong payload to upstream.
 
 import { describe, it, expect } from 'vitest';
-import { isRawForwardEligible } from '@/lib/relay';
+import { isRawForwardEligible, supportsUpstreamServiceTier } from '@/lib/relay';
+import { PROVIDERS } from '@/lib/providers';
+import type { ProviderConfig } from '@/lib/providers/types';
 
 // The eligible baseline: a request whose only change is (at most) a model
 // swap that didn't actually change the model. Each test below flips exactly
@@ -59,6 +61,18 @@ describe('isRawForwardEligible', () => {
     expect(isRawForwardEligible({ ...ELIGIBLE, injectStreamOptions: true })).toBe(false);
   });
 
+  it('disables forwarding when service_tier must be stripped', () => {
+    expect(isRawForwardEligible({ ...ELIGIBLE, stripServiceTier: true })).toBe(false);
+    expect(
+      isRawForwardEligible({
+        ...ELIGIBLE,
+        apiType: 'responses',
+        stripServiceTier: true,
+      })
+    ).toBe(false);
+    expect(isRawForwardEligible({ ...ELIGIBLE, stripServiceTier: false })).toBe(true);
+  });
+
   it('disables forwarding for the chat → Anthropic transform', () => {
     expect(
       isRawForwardEligible({ ...ELIGIBLE, apiType: 'chat', isAnthropicProvider: true })
@@ -96,7 +110,57 @@ describe('isRawForwardEligible', () => {
         isAnthropicProvider: true,
         modelChanged: true,
         injectStreamOptions: true,
+        stripServiceTier: true,
       })
     ).toBe(false);
+  });
+});
+
+describe('supportsUpstreamServiceTier', () => {
+  const customProvider = (overrides: Partial<ProviderConfig>): ProviderConfig => ({
+    name: 'prod_adaptionlabs_ai',
+    displayName: 'Adaption Labs',
+    baseUrl: 'https://prod.adaptionlabs.ai/v1',
+    modelPrefixes: ['qwen4-'],
+    headerFormat: 'openai',
+    envKeyField: 'PROD_ADAPTIONLABS_AI_KEYS',
+    isCustom: true,
+    ...overrides,
+  });
+
+  it('returns true for built-in openai, official api.openai.com custom providers, and evomap_ai', () => {
+    expect(supportsUpstreamServiceTier(PROVIDERS.openai, 'chat')).toBe(true);
+    expect(supportsUpstreamServiceTier(PROVIDERS.openai, 'responses')).toBe(true);
+    expect(
+      supportsUpstreamServiceTier(
+        customProvider({ name: 'openai_backup', baseUrl: 'https://api.openai.com/v1' }),
+        'chat'
+      )
+    ).toBe(true);
+    expect(
+      supportsUpstreamServiceTier(
+        customProvider({ name: 'openai_eu', baseUrl: 'https://eu.api.openai.com/v1' }),
+        'chat'
+      )
+    ).toBe(true);
+    expect(
+      supportsUpstreamServiceTier(
+        customProvider({ name: 'evomap_ai', baseUrl: 'https://evomap.example.com/v1' }),
+        'chat'
+      )
+    ).toBe(true);
+  });
+
+  it('returns true for native Anthropic messages but false for non-OpenAI upstreams', () => {
+    expect(supportsUpstreamServiceTier(PROVIDERS.anthropic, 'anthropicMessages')).toBe(true);
+    expect(supportsUpstreamServiceTier(PROVIDERS.anthropic, 'chat')).toBe(false);
+
+    expect(supportsUpstreamServiceTier(customProvider({}), 'chat')).toBe(false);
+    expect(supportsUpstreamServiceTier(customProvider({}), 'responses')).toBe(false);
+    expect(supportsUpstreamServiceTier(PROVIDERS.deepseek, 'chat')).toBe(false);
+    expect(supportsUpstreamServiceTier(PROVIDERS.google, 'chat')).toBe(false);
+    expect(supportsUpstreamServiceTier(PROVIDERS.openrouter, 'chat')).toBe(false);
+    expect(supportsUpstreamServiceTier(PROVIDERS.xiaomi, 'chat')).toBe(false);
+    expect(supportsUpstreamServiceTier(PROVIDERS.xiaomi_sgp_coding, 'chat')).toBe(false);
   });
 });

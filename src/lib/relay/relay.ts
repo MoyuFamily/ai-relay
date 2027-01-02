@@ -60,6 +60,36 @@ export interface GeminiNativeRelayRequest {
 type RelayApiType = 'chat' | 'responses' | 'anthropicMessages' | 'geminiNative';
 type RelayRequestBody = ChatCompletionRequest | ResponsesAPIRequest | AnthropicMessagesRequest | GeminiNativeRelayRequest;
 
+const SERVICE_TIER_SUPPORTED_PROVIDERS = new Set(['openai', 'evomap_ai']);
+
+function isOpenAIOfficialBaseUrl(provider: ProviderConfig): boolean {
+  const customBase = provider.envBaseUrlField ? process.env[provider.envBaseUrlField] : undefined;
+  const rawBase = customBase || provider.baseUrl;
+  if (!rawBase) return false;
+  try {
+    const hostname = new URL(rawBase.trim()).hostname.toLowerCase();
+    return hostname === 'api.openai.com' || hostname.endsWith('.api.openai.com');
+  } catch {
+    return false;
+  }
+}
+
+export function supportsUpstreamServiceTier(
+  provider: ProviderConfig,
+  apiType: RelayApiType = 'chat'
+): boolean {
+  if (apiType === 'anthropicMessages' && provider.headerFormat === 'anthropic') {
+    return true;
+  }
+  if (provider.headerFormat !== 'openai') {
+    return false;
+  }
+  return (
+    SERVICE_TIER_SUPPORTED_PROVIDERS.has(provider.name.toLowerCase()) ||
+    isOpenAIOfficialBaseUrl(provider)
+  );
+}
+
 /**
  * Whether the original request text can be forwarded upstream byte-for-byte
  * instead of re-serializing the (possibly transformed) request body.
@@ -72,6 +102,7 @@ type RelayRequestBody = ChatCompletionRequest | ResponsesAPIRequest | AnthropicM
  *     (alias resolution, virtual→real model mapping, or fallback override), or
  *   - `injectStreamOptions`: stream_options.include_usage was injected
  *     (chat / non-anthropic / non-CF streaming), or
+ *   - `stripServiceTier`: `service_tier` was stripped for an upstream that does not support it, or
  *   - chat → Anthropic transform (`apiType === 'chat' && isAnthropicProvider`,
  *     via transformToAnthropic), or
  *   - anthropicMessages → OpenAI transform (`apiType === 'anthropicMessages' &&
@@ -88,14 +119,23 @@ export function isRawForwardEligible(input: {
   isGeminiNativeProvider?: boolean;
   modelChanged: boolean;
   injectStreamOptions: boolean;
+  stripServiceTier?: boolean;
 }): boolean {
-  const { apiType, isAnthropicProvider, isGeminiNativeProvider: isGeminiUpstream, modelChanged, injectStreamOptions } = input;
+  const {
+    apiType,
+    isAnthropicProvider,
+    isGeminiNativeProvider: isGeminiUpstream,
+    modelChanged,
+    injectStreamOptions,
+    stripServiceTier = false,
+  } = input;
   if (apiType === 'geminiNative') {
-    return Boolean(isGeminiUpstream);
+    return Boolean(isGeminiUpstream) && !stripServiceTier;
   }
   const bodyRewritten =
     modelChanged ||
     injectStreamOptions ||
+    stripServiceTier ||
     (apiType === 'chat' && isAnthropicProvider) ||
     (apiType === 'anthropicMessages' && !isAnthropicProvider);
   return !bodyRewritten;
@@ -888,6 +928,12 @@ async function tryProviderWithRetries(
   const injectStreamOptions =
     apiType === 'chat' && !!body.stream && !isAnthropic && !isCloudflareSync() && !alreadyIncludesUsage;
 
+  const hasServiceTier =
+    apiType !== 'geminiNative' &&
+    Object.prototype.hasOwnProperty.call(body, 'service_tier') &&
+    (body as Record<string, unknown>).service_tier !== undefined;
+  const stripServiceTier = hasServiceTier && !supportsUpstreamServiceTier(provider, apiType);
+
   const rawPayload =
     rawBody &&
     isRawForwardEligible({
@@ -896,6 +942,7 @@ async function tryProviderWithRetries(
       isGeminiNativeProvider: isGeminiUpstream,
       modelChanged: resolvedModel !== body.model,
       injectStreamOptions,
+      stripServiceTier,
     })
       ? rawBody
       : undefined;
@@ -930,6 +977,10 @@ async function tryProviderWithRetries(
         bodyWithResolvedModel.stream_options = { include_usage: true, ...existingOpts };
       }
       requestBody = isAnthropic ? transformToAnthropic(bodyWithResolvedModel as ChatCompletionRequest) : bodyWithResolvedModel;
+    }
+
+    if (stripServiceTier) {
+      delete requestBody.service_tier;
     }
   }
 
